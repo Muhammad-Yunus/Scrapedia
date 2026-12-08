@@ -1,0 +1,6 @@
+{
+  "name": "Scrapedia",
+  "description": "Visual flow-based object detection dataset scraping, OpenCV preprocessing, SAM 3.1 CUDA quality gating, and RustFS storage pipeline builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

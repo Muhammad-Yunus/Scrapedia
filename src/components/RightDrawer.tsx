@@ -1,0 +1,878 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { MODULE_CATALOG } from '../data/defaultPipeline';
+import {
+  EdgeColor,
+  FlowEdge,
+  FlowNode,
+  NodeConfig,
+  NodeKind,
+} from '../types/scrapedia';
+import { renderNodeIcon } from './FlowCanvas';
+
+interface RightDrawerProps {
+  selectedNode: FlowNode | null;
+  selectedEdge: FlowEdge | null;
+  onClearSelection: () => void;
+  onAddNode: (kind: NodeKind) => void;
+  onUpdateNodeConfig: (nodeId: string, configPatch: Partial<NodeConfig>, subtitle?: string) => void;
+  onDeleteNode: (nodeId: string) => void;
+  onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
+  onDeleteEdge: (edgeId: string) => void;
+  targetClass: string;
+}
+
+export const RightDrawer: React.FC<RightDrawerProps> = ({
+  selectedNode,
+  selectedEdge,
+  onClearSelection,
+  onAddNode,
+  onUpdateNodeConfig,
+  onDeleteNode,
+  onUpdateEdge,
+  onDeleteEdge,
+  targetClass,
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({
+    flow_control: false,
+    tools: true,
+    opencv: false,
+    quality: false,
+    storage: false,
+  });
+
+  const [aiHelpOpen, setAiHelpOpen] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiSuggestion, setAiSuggestion] = useState<string | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+
+  const toggleSection = (key: string) => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const filteredModules = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return MODULE_CATALOG;
+    return MODULE_CATALOG.filter(
+      (m) =>
+        m.title.toLowerCase().includes(q) ||
+        m.description.toLowerCase().includes(q) ||
+        m.kind.toLowerCase().includes(q)
+    );
+  }, [searchQuery]);
+
+  const triggers = filteredModules.filter((m) => m.section === 'triggers');
+  const actions = filteredModules.filter((m) => m.section === 'actions');
+  const flowControls = filteredModules.filter((m) => m.section === 'flow_control');
+  const storages = filteredModules.filter((m) => m.section === 'storage');
+
+  const askAiHelp = async () => {
+    setAiLoading(true);
+    try {
+      const resp = await fetch('/api/ai-help', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetClass,
+          prompt: aiPrompt,
+        }),
+      });
+      const data = (await resp.json()) as { suggestion?: string };
+      setAiSuggestion(data.suggestion || 'No suggestion returned.');
+    } catch {
+      setAiSuggestion('Could not reach strategy assistant right now.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  return (
+    <aside className="w-[310px] lg:w-[332px] shrink-0 p-3.5 pl-2 bg-white flex flex-col gap-3 h-full">
+      {/* Top Floating Search Bar (matches reference image 1:1) */}
+      <div className="bg-[#F4F5F5] rounded-[18px] px-4 py-3 flex items-center gap-2.5 shrink-0">
+        <Search className="w-4 h-4 text-zinc-700 shrink-0" strokeWidth={2} />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => {
+            setSearchQuery(e.target.value);
+            if (selectedNode || selectedEdge) onClearSelection();
+          }}
+          placeholder="Search"
+          aria-label="Search modules"
+          className="w-full bg-transparent text-[13.5px] text-zinc-900 placeholder:text-zinc-500 focus:outline-none"
+        />
+      </div>
+
+      {/* Main Light-Gray Rounded Panel */}
+      <div className="flex-1 bg-[#ECEEED] rounded-[26px] p-4 flex flex-col overflow-hidden">
+        <div className="flex-1 overflow-y-auto scrapedia-scroll pr-1">
+          {selectedNode ? (
+            <div className="space-y-4">
+              <button
+                type="button"
+                onClick={onClearSelection}
+                className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-600 hover:text-zinc-950 transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to modules
+              </button>
+
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-black/[0.06]">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-full bg-white shadow-xs flex items-center justify-center text-zinc-900 shrink-0">
+                    {renderNodeIcon(selectedNode.kind, 'w-4 h-4')}
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-[14px] font-semibold text-zinc-900 truncate">
+                      {selectedNode.title}
+                    </h3>
+                    <p className="text-[11.5px] text-zinc-500 truncate">{selectedNode.subtitle}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  title="Remove node"
+                  onClick={() => onDeleteNode(selectedNode.id)}
+                  className="p-2 rounded-xl text-zinc-500 hover:text-rose-600 hover:bg-white/70 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Contextual Node Config Controls */}
+              {selectedNode.kind === 'image_search' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Search Query
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.config.searchQuery || ''}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { searchQuery: e.target.value },
+                          `Query ${e.target.value || 'object'}`
+                        )
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Detection Class Label
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.config.targetClass || ''}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { targetClass: e.target.value })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Preview Batch Size (per run)
+                    </label>
+                    <input
+                      type="number"
+                      min={3}
+                      max={24}
+                      value={selectedNode.config.batchSize || 12}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          batchSize: Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 tabular-nums border border-black/[0.06] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.kind === 'extract_fetch' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Concurrent Stream Batch
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={32}
+                      value={selectedNode.config.batchSize || 12}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { batchSize: Number(e.target.value) },
+                          `Batch ${e.target.value} streams`
+                        )
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 tabular-nums border border-black/[0.06]"
+                    />
+                  </div>
+                  <p className="text-[11.5px] text-zinc-500 leading-relaxed">
+                    Verifies HTTP status, image MIME headers, SHA-256 deduplication, and SSRF bounds before forwarding to OpenCV.
+                  </p>
+                </div>
+              )}
+
+              {selectedNode.kind === 'opencv_preprocess' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Width (px)
+                      </label>
+                      <input
+                        type="number"
+                        step={32}
+                        min={256}
+                        max={2048}
+                        value={selectedNode.config.resizeWidth || 640}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(
+                            selectedNode.id,
+                            { resizeWidth: Number(e.target.value) },
+                            `${e.target.value}px · Blur check`
+                          )
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[13px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Height (px)
+                      </label>
+                      <input
+                        type="number"
+                        step={32}
+                        min={256}
+                        max={2048}
+                        value={selectedNode.config.resizeHeight || 640}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, {
+                            resizeHeight: Number(e.target.value),
+                          })
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[13px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Crop & Pad Strategy
+                    </label>
+                    <select
+                      value={selectedNode.config.cropMode || 'letterbox'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          cropMode: e.target.value as NodeConfig['cropMode'],
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    >
+                      <option value="letterbox">Letterbox Pad (YOLO Standard)</option>
+                      <option value="sam_bbox_crop">Smart SAM 3.1 BBox Crop</option>
+                      <option value="center_crop">Center Square Crop</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Min Blur Variance ({selectedNode.config.blurThreshold || 110})
+                    </label>
+                    <input
+                      type="range"
+                      min={40}
+                      max={300}
+                      step={10}
+                      value={selectedNode.config.blurThreshold || 110}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          blurThreshold: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-zinc-900"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.kind === 'sam_detect' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      SAM 3.1 Backbone
+                    </label>
+                    <select
+                      value={selectedNode.config.samModel || 'sam3.1_hiera_large'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          samModel: e.target.value as NodeConfig['samModel'],
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    >
+                      <option value="sam3.1_hiera_large">SAM 3.1 Hiera Large (CUDA FP16)</option>
+                      <option value="sam3.1_hiera_base_plus">SAM 3.1 Hiera Base+</option>
+                      <option value="sam3.1_hiera_tiny">SAM 3.1 Hiera Tiny (Fast)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Min SAM Confidence ({(selectedNode.config.samConfidenceThreshold ?? 0.82).toFixed(2)})
+                    </label>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={0.98}
+                      step={0.02}
+                      value={selectedNode.config.samConfidenceThreshold ?? 0.82}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          samConfidenceThreshold: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-zinc-900"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                        Min Area Ratio
+                      </label>
+                      <input
+                        type="number"
+                        step={0.02}
+                        min={0.01}
+                        max={0.5}
+                        value={selectedNode.config.minAreaRatio ?? 0.08}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, {
+                            minAreaRatio: Number(e.target.value),
+                          })
+                        }
+                        className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                        Max Area Ratio
+                      </label>
+                      <input
+                        type="number"
+                        step={0.02}
+                        min={0.3}
+                        max={0.99}
+                        value={selectedNode.config.maxAreaRatio ?? 0.88}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, {
+                            maxAreaRatio: Number(e.target.value),
+                          })
+                        }
+                        className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Colab CUDA Worker URL (Optional)
+                    </label>
+                    <input
+                      type="url"
+                      placeholder="https://xxxx.ngrok-free.app"
+                      value={selectedNode.config.colabWorkerUrl || ''}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          colabWorkerUrl: e.target.value,
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] border border-black/[0.06]"
+                    />
+                    <p className="text-[11px] text-zinc-500 mt-1">
+                      Leave empty to run preview quality gate here, or paste your Google Colab tunnel URL for CUDA GPU inference.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.kind === 'quality_gate' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Minimum Quality Score ({(selectedNode.config.samConfidenceThreshold ?? 0.82).toFixed(2)})
+                    </label>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={0.98}
+                      step={0.02}
+                      value={selectedNode.config.samConfidenceThreshold ?? 0.82}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { samConfidenceThreshold: Number(e.target.value) },
+                          `Min score ${Number(e.target.value).toFixed(2)}`
+                        )
+                      }
+                      className="w-full accent-zinc-900"
+                    />
+                  </div>
+                  <p className="text-[11.5px] text-zinc-500 leading-relaxed">
+                    Rejects images where the object is missing, blurred, heavily occluded, or outside bounding-box scale constraints.
+                  </p>
+                </div>
+              )}
+
+              {selectedNode.kind === 'loop_strategy' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Target Verified Dataset Count
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={10000}
+                      step={50}
+                      value={selectedNode.config.targetCount || 500}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { targetCount: Number(e.target.value) },
+                          `Target ${e.target.value} imgs`
+                        )
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] tabular-nums border border-black/[0.06]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Loop Strategy
+                    </label>
+                    <select
+                      value={selectedNode.config.strategyMode || 'multi_angle_industrial'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          strategyMode: e.target.value as NodeConfig['strategyMode'],
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    >
+                      <option value="multi_angle_industrial">Multi-Angle & Context Expansion</option>
+                      <option value="diverse_context">Diverse Outdoor & Indoor Scenes</option>
+                      <option value="strict_single_query">Strict Exact Query Pagination</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Max Loop Iterations
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={40}
+                      value={selectedNode.config.maxIterations || 8}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          maxIterations: Number(e.target.value),
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] tabular-nums border border-black/[0.06]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.kind === 'yolo_pack' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Annotation Format
+                    </label>
+                    <select
+                      value={selectedNode.config.annotationFormat || 'yolo_txt'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          annotationFormat: e.target.value as NodeConfig['annotationFormat'],
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    >
+                      <option value="yolo_txt">YOLO v8/v11 (.txt)</option>
+                      <option value="coco_json">COCO Detection (.json)</option>
+                      <option value="both">Both YOLO + COCO</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {selectedNode.kind === 'rustfs_upload' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      RustFS Bucket
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.config.rustfsBucket || 'scrapedia-datasets'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { rustfsBucket: e.target.value })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Key Prefix
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.config.rustfsPrefix || 'datasets/'}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { rustfsPrefix: e.target.value })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : selectedEdge ? (
+            <div className="space-y-4">
+              <button
+                type="button"
+                onClick={onClearSelection}
+                className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-600 hover:text-zinc-950 transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to modules
+              </button>
+              <div className="pb-3 border-b border-black/[0.06]">
+                <h3 className="text-[14px] font-semibold text-zinc-900">Route Connector</h3>
+                <p className="text-[11.5px] text-zinc-500">Configure data flow branch styling</p>
+              </div>
+              <div>
+                <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                  Edge Label
+                </label>
+                <input
+                  type="text"
+                  value={selectedEdge.label || ''}
+                  onChange={(e) => onUpdateEdge(selectedEdge.id, { label: e.target.value })}
+                  className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11.5px] font-medium text-zinc-700 mb-1.5">
+                  Branch Color
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['sky', 'charcoal', 'sage', 'rose'] as EdgeColor[]).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => onUpdateEdge(selectedEdge.id, { color: c })}
+                      className={`py-1.5 rounded-lg text-[11.5px] font-medium capitalize border cursor-pointer ${
+                        selectedEdge.color === c
+                          ? 'bg-zinc-900 text-white border-zinc-900'
+                          : 'bg-white text-zinc-700 border-black/[0.08]'
+                      }`}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onDeleteEdge(selectedEdge.id)}
+                className="w-full py-2 rounded-xl bg-white text-rose-600 text-[12.5px] font-medium border border-rose-200 hover:bg-rose-50 transition-colors cursor-pointer"
+              >
+                Disconnect Edge
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {/* Accordion 1: Flow Control */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleSection('flow_control')}
+                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
+                >
+                  {openSections.flow_control ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                  )}
+                  <span>Flow Control</span>
+                </button>
+                {openSections.flow_control && (
+                  <div className="mt-2 space-y-2.5 pl-1">
+                    {flowControls.map((mod) => (
+                      <button
+                        key={mod.kind}
+                        type="button"
+                        onClick={() => onAddNode(mod.kind)}
+                        className="w-full flex items-start gap-3 p-1.5 rounded-2xl hover:bg-white/60 transition-colors text-left cursor-pointer"
+                      >
+                        <span className="w-9 h-9 rounded-full bg-white shadow-xs flex items-center justify-center text-zinc-900 shrink-0 mt-0.5">
+                          {renderNodeIcon(mod.kind, 'w-4 h-4')}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-zinc-900 leading-tight">
+                            {mod.title}
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500 leading-snug mt-0.5">
+                            {mod.description}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Accordion 2: Tools (Expanded by default matching reference image) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleSection('tools')}
+                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
+                >
+                  {openSections.tools ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                  )}
+                  <span>Tools</span>
+                </button>
+
+                {openSections.tools && (
+                  <div className="mt-2 space-y-3 pl-1">
+                    {triggers.length > 0 && (
+                      <div>
+                        <div className="text-[10px] font-semibold tracking-wider text-zinc-400 mb-2 pl-1">
+                          TRIGGERS
+                        </div>
+                        <div className="space-y-2.5">
+                          {triggers.map((mod) => (
+                            <button
+                              key={mod.kind}
+                              type="button"
+                              onClick={() => onAddNode(mod.kind)}
+                              className="w-full flex items-start gap-3 p-1.5 rounded-2xl hover:bg-white/60 transition-colors text-left cursor-pointer"
+                            >
+                              <span className="w-9 h-9 rounded-full bg-white shadow-xs flex items-center justify-center text-zinc-900 shrink-0 mt-0.5">
+                                {renderNodeIcon(mod.kind, 'w-4 h-4')}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-[13px] font-semibold text-zinc-900 leading-tight">
+                                  {mod.title}
+                                </div>
+                                <div className="text-[11.5px] text-zinc-500 leading-snug mt-0.5">
+                                  {mod.description}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {actions.length > 0 && (
+                      <div>
+                        <div className="text-[10px] font-semibold tracking-wider text-zinc-400 mb-2 pl-1">
+                          ACTIONS
+                        </div>
+                        <div className="space-y-2.5">
+                          {actions.map((mod) => (
+                            <button
+                              key={mod.kind}
+                              type="button"
+                              onClick={() => onAddNode(mod.kind)}
+                              className="w-full flex items-start gap-3 p-1.5 rounded-2xl hover:bg-white/60 transition-colors text-left cursor-pointer"
+                            >
+                              <span className="w-9 h-9 rounded-full bg-white shadow-xs flex items-center justify-center text-zinc-900 shrink-0 mt-0.5">
+                                {renderNodeIcon(mod.kind, 'w-4 h-4')}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-[13px] font-semibold text-zinc-900 leading-tight">
+                                  {mod.title}
+                                </div>
+                                <div className="text-[11.5px] text-zinc-500 leading-snug mt-0.5">
+                                  {mod.description}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsed sections matching reference rhythm */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleSection('opencv')}
+                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
+                >
+                  {openSections.opencv ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                  )}
+                  <span>OpenCV & CUDA</span>
+                </button>
+                {openSections.opencv && (
+                  <p className="text-[11.5px] text-zinc-500 pl-6 py-1.5 leading-relaxed">
+                    Letterbox resize, perceptual hash deduplication, and Laplacian sharpness filtering before SAM 3.1 GPU inference.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleSection('quality')}
+                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
+                >
+                  {openSections.quality ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                  )}
+                  <span>SAM 3.1 Quality Gate</span>
+                </button>
+                {openSections.quality && (
+                  <p className="text-[11.5px] text-zinc-500 pl-6 py-1.5 leading-relaxed">
+                    Validates object presence, segmentation IoU confidence, and bounding-box coverage ratio.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleSection('storage')}
+                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
+                >
+                  {openSections.storage ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
+                  )}
+                  <span>RustFS Storage</span>
+                </button>
+                {openSections.storage && (
+                  <div className="mt-1.5 space-y-2 pl-1">
+                    {storages.map((mod) => (
+                      <button
+                        key={mod.kind}
+                        type="button"
+                        onClick={() => onAddNode(mod.kind)}
+                        className="w-full flex items-start gap-3 p-1.5 rounded-2xl hover:bg-white/60 transition-colors text-left cursor-pointer"
+                      >
+                        <span className="w-9 h-9 rounded-full bg-white shadow-xs flex items-center justify-center text-zinc-900 shrink-0 mt-0.5">
+                          {renderNodeIcon(mod.kind, 'w-4 h-4')}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-semibold text-zinc-900 leading-tight">
+                            {mod.title}
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500 leading-snug mt-0.5">
+                            {mod.description}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Inline AI Help Expansion */}
+          {aiHelpOpen && (
+            <div className="mt-4 bg-white rounded-2xl p-3 border border-black/[0.06] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[12px] font-semibold text-zinc-900">
+                  Strategy & Threshold Helper
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAiHelpOpen(false)}
+                  className="text-[11px] text-zinc-500 hover:text-zinc-900 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={aiPrompt}
+                  onChange={(e) => setAiPrompt(e.target.value)}
+                  placeholder={`Optimize "${targetClass}" scraping...`}
+                  className="flex-1 bg-[#F4F5F5] rounded-xl px-2.5 py-1.5 text-[12px] text-zinc-900 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={aiLoading}
+                  onClick={askAiHelp}
+                  className="px-3 py-1.5 rounded-xl bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {aiLoading ? '...' : 'Suggest'}
+                </button>
+              </div>
+              {aiSuggestion && (
+                <div className="text-[11.5px] text-zinc-600 whitespace-pre-line leading-relaxed bg-[#F8F9FA] rounded-xl p-2.5">
+                  {aiSuggestion}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom AI Help Pill (matches reference image 1:1) */}
+        <div className="pt-3 shrink-0">
+          <div className="ai-help-halo p-[2px] rounded-full shadow-[0_2px_10px_rgba(0,0,0,0.04)]">
+            <button
+              type="button"
+              onClick={() => {
+                setAiHelpOpen((v) => !v);
+                if (!aiSuggestion && !aiLoading) {
+                  void askAiHelp();
+                }
+              }}
+              className="w-full bg-white/95 hover:bg-white rounded-full px-3.5 py-2 flex items-center justify-between transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-1 text-[13px] font-semibold text-zinc-900">
+                <span>AI</span>
+                <Sparkles className="w-3.5 h-3.5 text-zinc-900 fill-zinc-900" />
+                <span>Help</span>
+              </span>
+              <span className="bg-[#18181B] text-white text-[10px] font-medium px-2 py-0.5 rounded-full leading-tight">
+                beta
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+};

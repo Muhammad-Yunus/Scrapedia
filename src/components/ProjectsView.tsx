@@ -70,7 +70,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [name, setName] = useState('Forklift Object Detection');
   const [targetClass, setTargetClass] = useState('forklift');
   const [searchQuery, setSearchQuery] = useState('forklift');
-  const [crawlMode, setCrawlMode] = useState<CrawlMode>('multi_source_web');
+  const [crawlMode, setCrawlMode] = useState<CrawlMode>('searxng');
   const [searxngUrl, setSearxngUrl] = useState('');
   const [searxngEngines, setSearxngEngines] = useState('');
   const [searxTesting, setSearxTesting] = useState(false);
@@ -581,11 +581,11 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       onChange={(e) => setCrawlMode(e.target.value as CrawlMode)}
                       className="w-full bg-[#F4F5F5] rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
                     >
-                      <option value="multi_source_web">
-                        Web Search (Wikimedia Commons + Openverse)
-                      </option>
                       <option value="searxng">
-                        SearXNG Metasearch (Google / Bing / DDG Images)
+                        SearXNG Metasearch (Local Sandbox · Auto-Hosted)
+                      </option>
+                      <option value="multi_source_web">
+                        Hybrid Web (Local SearXNG + Wikimedia + Openverse)
                       </option>
                       <option value="wikimedia_only">Wikimedia Commons Only (High-Res CC)</option>
                       <option value="openverse_only">Openverse Stock Search Only</option>
@@ -614,13 +614,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                          SearXNG Instance URL
+                          SearXNG Instance URL (Optional Override)
                         </label>
                         <input
                           type="url"
                           value={searxngUrl}
                           onChange={(e) => setSearxngUrl(e.target.value)}
-                          placeholder="http://127.0.0.1:8080 (or SEARXNG_URL env)"
+                          placeholder="Auto: http://127.0.0.1:8888 (Sandbox SearXNG)"
                           className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] font-mono border border-black/[0.06]"
                         />
                       </div>
@@ -639,7 +639,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <p className="text-[11px] text-zinc-500">
-                        Pastikan <span className="font-mono">formats: [html, json]</span> aktif di <span className="font-mono">settings.yml</span> SearXNG.
+                        Kosongkan URL untuk memakai <span className="font-mono">SearXNG lokal di sandbox ini</span> (auto-hosted di <span className="font-mono">127.0.0.1:8888</span>).
                       </p>
                       <button
                         type="button"

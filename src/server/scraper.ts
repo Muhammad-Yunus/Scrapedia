@@ -3,6 +3,11 @@ import sharp from 'sharp';
 import { GoogleGenAI, Type } from '@google/genai';
 import { validateExternalImageUrl, validateServiceEndpointUrl } from './ssrf.ts';
 import { sharedLocalPythonWorker } from './localPythonWorker.ts';
+import {
+  ensureLocalSearxngRunning,
+  getLocalSearxngBaseUrl,
+  isLocalSearxngInstalled,
+} from './localSearxng.ts';
 
 export interface SearchCandidate {
   url: string;
@@ -318,7 +323,14 @@ export async function extractCandidatesFromSeedUrls(
 }
 
 export function resolveSearxngEndpointUrl(overrideUrl?: string): string {
-  return (overrideUrl || process.env.SEARXNG_URL || '').trim();
+  const custom = (overrideUrl || '').trim();
+  if (custom) return custom;
+  const envUrl = (process.env.SEARXNG_URL || '').trim();
+  if (envUrl) return envUrl;
+  if (isLocalSearxngInstalled()) {
+    return getLocalSearxngBaseUrl();
+  }
+  return '';
 }
 
 function buildSearxngSearchUrl(
@@ -347,15 +359,21 @@ async function fetchSearxngResponse(
   initialUrl: URL,
   timeoutMs: number
 ): Promise<{ ok: boolean; status: number; contentType: string; json: unknown | null; origin: string }> {
+  const localOrigin = new URL(getLocalSearxngBaseUrl()).origin;
   let targetUrl = initialUrl;
   for (let hop = 0; hop < 2; hop++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': 'ScrapediaDatasetBuilder/1.0',
+    };
+    if (targetUrl.origin === localOrigin) {
+      headers['X-Forwarded-For'] = '127.0.0.1';
+      headers['X-Real-IP'] = '127.0.0.1';
+    }
     const resp = await fetch(targetUrl.toString(), {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'ScrapediaDatasetBuilder/1.0',
-      },
+      headers,
       redirect: 'manual',
       signal: controller.signal,
     });
@@ -394,8 +412,15 @@ export async function testSearxngEndpoint(
   if (!endpoint) {
     return {
       ok: false,
-      message: 'SearXNG URL is required (or set SEARXNG_URL in environment).',
+      message: 'SearXNG URL is required (or install local sandbox SearXNG).',
     };
+  }
+
+  if (endpoint === getLocalSearxngBaseUrl()) {
+    const boot = await ensureLocalSearxngRunning();
+    if (!boot.ok) {
+      return { ok: false, message: boot.message };
+    }
   }
 
   let searchUrl: URL;
@@ -469,6 +494,11 @@ export async function searchSearxngImages(
 ): Promise<SearchCandidate[]> {
   const endpoint = resolveSearxngEndpointUrl(searxngUrl);
   if (!endpoint) return [];
+
+  if (endpoint === getLocalSearxngBaseUrl()) {
+    const boot = await ensureLocalSearxngRunning();
+    if (!boot.ok) return [];
+  }
 
   let searchUrl: URL;
   try {

@@ -27,7 +27,6 @@ import {
   evaluateCandidate,
   PipelineStageFlags,
   PipelineStrategyParams,
-  resolveSearxngEndpointUrl,
   searchImagesBatch,
   testColabWorkerHealth,
   testSearxngEndpoint,
@@ -36,6 +35,11 @@ import {
   checkHuggingFaceSamStatus,
   checkLocalPythonEnvironment,
 } from './src/server/localPythonWorker.ts';
+import {
+  ensureLocalSearxngRunning,
+  getLocalSearxngStatus,
+  isLocalSearxngInstalled,
+} from './src/server/localSearxng.ts';
 import { validateServiceEndpointUrl } from './src/server/ssrf.ts';
 
 function sanitizeNodesForStorage(nodesRaw: unknown) {
@@ -502,11 +506,15 @@ async function startServer() {
   }
 
   app.get('/api/detector/status', async (_req, res) => {
-    const localPython = await checkLocalPythonEnvironment('auto');
+    const [localPython, localSearxng] = await Promise.all([
+      checkLocalPythonEnvironment('auto'),
+      getLocalSearxngStatus(),
+    ]);
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       hfTokenEnvConfigured: Boolean((process.env.HF_TOKEN || '').trim()),
-      searxngEnvConfigured: Boolean(resolveSearxngEndpointUrl()),
+      searxngEnvConfigured: Boolean((process.env.SEARXNG_URL || '').trim()) || localSearxng.installed,
+      localSearxng,
       localPython,
     });
   });
@@ -1302,6 +1310,15 @@ Provide a concise, practical 3-bullet recommendation covering:
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Scrapedia server listening on http://0.0.0.0:${PORT}`);
+    if (isLocalSearxngInstalled() && !(process.env.SEARXNG_URL || '').trim()) {
+      void ensureLocalSearxngRunning().then((res) => {
+        if (res.ok) {
+          console.log(`[local-searxng] ${res.message}`);
+        } else {
+          console.warn(`[local-searxng] ${res.message}`);
+        }
+      });
+    }
   });
 }
 

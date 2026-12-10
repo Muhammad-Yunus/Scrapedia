@@ -544,7 +544,14 @@ export default function App() {
                 minAreaRatio: 0.08,
                 maxAreaRatio: 0.88,
               }
-            : {},
+            : kind === 'image_search'
+              ? {
+                  crawlMode: 'searxng',
+                  searxngUrl: '',
+                  searxngEngines: '',
+                  batchSize: 12,
+                }
+              : {},
       };
       setNodes((prev) => [...prev, newNode]);
       const sourceId = connectFromId ?? selectedNodeId;

@@ -315,11 +315,11 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       }}
                       className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] text-zinc-900 border border-black/[0.06]"
                     >
-                      <option value="multi_source_web">
-                        Web Search (Wikimedia + Openverse)
-                      </option>
                       <option value="searxng">
-                        SearXNG Metasearch (Google / Bing / DDG Images)
+                        SearXNG Metasearch (Local Sandbox · Auto-Hosted)
+                      </option>
+                      <option value="multi_source_web">
+                        Hybrid Web (Local SearXNG + Wikimedia + Openverse)
                       </option>
                       <option value="wikimedia_only">Wikimedia Commons Only</option>
                       <option value="openverse_only">Openverse Stock Only</option>
@@ -389,11 +389,11 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         <div className="space-y-2.5 p-2.5 rounded-xl bg-white/75 border border-black/[0.06]">
                           <div>
                             <label className="block text-[11px] font-medium text-zinc-700 mb-1">
-                              SearXNG Instance URL
+                              SearXNG Instance URL (Optional Override)
                             </label>
                             <input
                               type="url"
-                              placeholder="http://127.0.0.1:8080 (or SEARXNG_URL env)"
+                              placeholder="Auto: http://127.0.0.1:8888 (Sandbox SearXNG)"
                               value={selectedNode.config.searxngUrl || ''}
                               onChange={(e) =>
                                 onUpdateNodeConfig(selectedNode.id, {
@@ -430,7 +430,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                             }
                             className="w-full py-1.5 px-3 rounded-xl bg-zinc-900 text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-40 transition-colors cursor-pointer"
                           >
-                            {searxTesting ? 'Testing SearXNG...' : 'Test SearXNG JSON API'}
+                            {searxTesting ? 'Testing SearXNG...' : 'Test Local SearXNG'}
                           </button>
                           {searxTestMsg && (
                             <div
@@ -444,9 +444,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                             </div>
                           )}
                           <p className="text-[10.5px] text-zinc-500 leading-relaxed">
-                            Requires <span className="font-mono">formats: [html, json]</span> enabled under{' '}
-                            <span className="font-mono">search:</span> in your SearXNG{' '}
-                            <span className="font-mono">settings.yml</span>.
+                            Leave URL blank to use built-in <span className="font-mono">SearXNG</span> hosted inside this sandbox (<span className="font-mono">127.0.0.1:8888</span>).
                           </p>
                         </div>
                       )}

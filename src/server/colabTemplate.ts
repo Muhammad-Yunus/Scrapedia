@@ -1,6 +1,8 @@
 export interface ColabExportParams {
   pipelineName: string;
   crawlMode?: string;
+  searxngUrl?: string;
+  searxngEngines?: string;
   searchQuery: string;
   targetClass: string;
   seedUrlsText?: string;
@@ -54,6 +56,8 @@ from botocore.client import Config
 # ==========================================
 CONFIG = {
     "crawl_mode": ${JSON.stringify(params.crawlMode || 'multi_source_web')},
+    "searxng_url": os.environ.get("SEARXNG_URL", ${JSON.stringify(params.searxngUrl || '')}),
+    "searxng_engines": ${JSON.stringify(params.searxngEngines || '')},
     "search_query": ${JSON.stringify(params.searchQuery)},
     "target_class": ${JSON.stringify(params.targetClass)},
     "seed_urls": ${JSON.stringify((params.seedUrlsText || '').split(/[\n,\s]+/).map((s) => s.trim()).filter(Boolean))},
@@ -347,6 +351,29 @@ def search_wikimedia_images(query: str, offset: int = 0, limit: int = 50):
             results.append(info["url"])
     return results
 
+def search_searxng_images(query: str, pageno: int = 1):
+    base = (CONFIG.get("searxng_url") or "").strip().rstrip("/")
+    if not base:
+        return []
+    search_url = base if base.endswith("/search") else f"{base}/search"
+    params = {
+        "q": query,
+        "categories": "images",
+        "format": "json",
+        "pageno": pageno,
+        "safesearch": 0,
+    }
+    if CONFIG.get("searxng_engines"):
+        params["engines"] = CONFIG["searxng_engines"]
+    resp = requests.get(search_url, params=params, headers={"Accept": "application/json", "User-Agent": "Scrapedia-Colab/1.0"}, timeout=15)
+    resp.raise_for_status()
+    results = []
+    for item in resp.json().get("results", []):
+        img_url = item.get("img_src") or item.get("url")
+        if img_url:
+            results.append(img_url)
+    return results
+
 def run_scrapedia_loop():
     s3_client = boto3.client(
         "s3",
@@ -388,11 +415,19 @@ def run_scrapedia_loop():
                 break
             print(f"\\n[Seed URLs Mode] Fetching {len(CONFIG['seed_urls'])} configured URLs...")
             sources = [("url", u) for u in CONFIG["seed_urls"]]
+        elif CONFIG["crawl_mode"] == "searxng":
+            q = query_variants[iteration % len(query_variants)]
+            pageno = (iteration // len(query_variants)) + 1
+            print(f"\\n[Loop {iteration + 1}/{CONFIG['max_iterations']}] SearXNG Searching: '{q}' (page={pageno}) | Progress: {verified_count}/{CONFIG['target_count']}")
+            sources = [("url", u) for u in search_searxng_images(q, pageno=pageno)]
         else:
             q = query_variants[iteration % len(query_variants)]
             offset = (iteration // len(query_variants)) * 50
             print(f"\\n[Loop {iteration + 1}/{CONFIG['max_iterations']}] Searching: '{q}' (offset={offset}) | Progress: {verified_count}/{CONFIG['target_count']}")
-            sources = [("url", u) for u in search_wikimedia_images(q, offset=offset, limit=50)]
+            urls = search_wikimedia_images(q, offset=offset, limit=50)
+            if CONFIG.get("searxng_url"):
+                urls = search_searxng_images(q, pageno=(iteration // len(query_variants)) + 1) + urls
+            sources = [("url", u) for u in urls]
 
         for src_type, src_val in sources:
             if verified_count >= CONFIG["target_count"]:

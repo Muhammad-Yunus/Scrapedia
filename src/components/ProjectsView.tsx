@@ -71,6 +71,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [targetClass, setTargetClass] = useState('forklift');
   const [searchQuery, setSearchQuery] = useState('forklift');
   const [crawlMode, setCrawlMode] = useState<CrawlMode>('multi_source_web');
+  const [searxngUrl, setSearxngUrl] = useState('');
+  const [searxngEngines, setSearxngEngines] = useState('');
+  const [searxTesting, setSearxTesting] = useState(false);
+  const [searxStatusText, setSearxStatusText] = useState<string | null>(null);
   const [seedUrlsText, setSeedUrlsText] = useState('');
   const [localFolderPath, setLocalFolderPath] = useState('/content/drive/MyDrive/raw_images');
   const [targetCount, setTargetCount] = useState(500);
@@ -138,6 +142,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         targetClass: targetClass.trim(),
         searchQuery: (searchQuery || targetClass).trim(),
         crawlMode,
+        searxngUrl: searxngUrl.trim(),
+        searxngEngines: searxngEngines.trim(),
         seedUrlsText,
         localFolderPath,
         targetCount,
@@ -172,6 +178,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         edgesJson: edges,
         strategyConfigJson: {
           crawlMode,
+          searxngUrl: searxngUrl.trim(),
+          searxngEngines: searxngEngines.trim(),
           searchQuery: (searchQuery || targetClass).trim(),
           targetClass: targetClass.trim(),
           targetCount,
@@ -576,6 +584,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       <option value="multi_source_web">
                         Web Search (Wikimedia Commons + Openverse)
                       </option>
+                      <option value="searxng">
+                        SearXNG Metasearch (Google / Bing / DDG Images)
+                      </option>
                       <option value="wikimedia_only">Wikimedia Commons Only (High-Res CC)</option>
                       <option value="openverse_only">Openverse Stock Search Only</option>
                       <option value="seed_urls">Seed URLs / HTTP Directory Index</option>
@@ -597,6 +608,78 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                     />
                   </div>
                 </div>
+
+                {crawlMode === 'searxng' && (
+                  <div className="p-3 rounded-xl bg-[#F4F5F5]/80 border border-black/[0.06] space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                          SearXNG Instance URL
+                        </label>
+                        <input
+                          type="url"
+                          value={searxngUrl}
+                          onChange={(e) => setSearxngUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:8080 (or SEARXNG_URL env)"
+                          className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] font-mono border border-black/[0.06]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                          Engines (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={searxngEngines}
+                          onChange={(e) => setSearxngEngines(e.target.value)}
+                          placeholder="google images, bing images, duckduckgo images"
+                          className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] font-mono border border-black/[0.06]"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-zinc-500">
+                        Pastikan <span className="font-mono">formats: [html, json]</span> aktif di <span className="font-mono">settings.yml</span> SearXNG.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={searxTesting}
+                        onClick={async () => {
+                          if (!authToken) return;
+                          setSearxTesting(true);
+                          setSearxStatusText(null);
+                          try {
+                            const r = await fetch('/api/searxng/test', {
+                              method: 'POST',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                Authorization: `Bearer ${authToken}`,
+                              },
+                              body: JSON.stringify({
+                                searxngUrl: searxngUrl.trim() || undefined,
+                                searxngEngines: searxngEngines.trim() || undefined,
+                              }),
+                            });
+                            const d = (await r.json()) as { message?: string };
+                            setSearxStatusText(d.message || 'Checked SearXNG endpoint.');
+                          } catch {
+                            setSearxStatusText('Gagal menghubungi endpoint test SearXNG.');
+                          } finally {
+                            setSearxTesting(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-white border border-black/[0.08] text-[12px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        {searxTesting ? 'Testing...' : 'Test SearXNG JSON API'}
+                      </button>
+                    </div>
+                    {searxStatusText && (
+                      <div className="rounded-lg bg-white px-3 py-2 text-[11.5px] text-zinc-700 border border-black/[0.06]">
+                        {searxStatusText}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {crawlMode === 'seed_urls' && (
                   <div>

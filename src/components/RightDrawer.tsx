@@ -83,6 +83,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
     summary: string;
     repos?: Array<{ repo: string; accessGranted: boolean; note: string }>;
   } | null>(null);
+  const [searxTesting, setSearxTesting] = useState(false);
+  const [searxTestMsg, setSearxTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [connectTargetId, setConnectTargetId] = useState('');
 
   const testColabWorker = async (url: string) => {
@@ -165,6 +167,34 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       setHfStatus({ ok: false, summary: 'Unable to reach Hugging Face API.' });
     } finally {
       setHfChecking(false);
+    }
+  };
+
+  const testSearxngInstance = async (searxngUrl?: string, searxngEngines?: string) => {
+    if (!authToken) return;
+    setSearxTesting(true);
+    setSearxTestMsg(null);
+    try {
+      const resp = await fetch('/api/searxng/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          searxngUrl: searxngUrl || undefined,
+          searxngEngines: searxngEngines || undefined,
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; message?: string };
+      setSearxTestMsg({
+        ok: Boolean(data.ok),
+        text: data.message || (data.ok ? 'SearXNG JSON API online.' : 'SearXNG test failed.'),
+      });
+    } catch {
+      setSearxTestMsg({ ok: false, text: 'Unable to reach SearXNG test endpoint.' });
+    } finally {
+      setSearxTesting(false);
     }
   };
 
@@ -278,13 +308,18 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                             ? 'Seed URLs'
                             : mode === 'local_folder_colab'
                               ? 'Colab folder'
-                              : `Query ${selectedNode.config.searchQuery || targetClass}`;
+                              : mode === 'searxng'
+                                ? `SearXNG ${selectedNode.config.searchQuery || targetClass}`
+                                : `Query ${selectedNode.config.searchQuery || targetClass}`;
                         onUpdateNodeConfig(selectedNode.id, { crawlMode: mode }, sub);
                       }}
                       className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] text-zinc-900 border border-black/[0.06]"
                     >
                       <option value="multi_source_web">
                         Web Search (Wikimedia + Openverse)
+                      </option>
+                      <option value="searxng">
+                        SearXNG Metasearch (Google / Bing / DDG Images)
                       </option>
                       <option value="wikimedia_only">Wikimedia Commons Only</option>
                       <option value="openverse_only">Openverse Stock Only</option>
@@ -329,23 +364,93 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       </p>
                     </div>
                   ) : (
-                    <div>
-                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                        Search Query
-                      </label>
-                      <input
-                        type="text"
-                        value={selectedNode.config.searchQuery || ''}
-                        onChange={(e) =>
-                          onUpdateNodeConfig(
-                            selectedNode.id,
-                            { searchQuery: e.target.value },
-                            `Query ${e.target.value || 'object'}`
-                          )
-                        }
-                        className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
-                      />
-                    </div>
+                    <>
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                          Search Query
+                        </label>
+                        <input
+                          type="text"
+                          value={selectedNode.config.searchQuery || ''}
+                          onChange={(e) =>
+                            onUpdateNodeConfig(
+                              selectedNode.id,
+                              { searchQuery: e.target.value },
+                              selectedNode.config.crawlMode === 'searxng'
+                                ? `SearXNG ${e.target.value || 'object'}`
+                                : `Query ${e.target.value || 'object'}`
+                            )
+                          }
+                          className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
+                        />
+                      </div>
+
+                      {selectedNode.config.crawlMode === 'searxng' && (
+                        <div className="space-y-2.5 p-2.5 rounded-xl bg-white/75 border border-black/[0.06]">
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                              SearXNG Instance URL
+                            </label>
+                            <input
+                              type="url"
+                              placeholder="http://127.0.0.1:8080 (or SEARXNG_URL env)"
+                              value={selectedNode.config.searxngUrl || ''}
+                              onChange={(e) =>
+                                onUpdateNodeConfig(selectedNode.id, {
+                                  searxngUrl: e.target.value,
+                                })
+                              }
+                              className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12px] font-mono text-zinc-900 border border-black/[0.06] focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                              Engines (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              placeholder="google images, bing images, duckduckgo images"
+                              value={selectedNode.config.searxngEngines || ''}
+                              onChange={(e) =>
+                                onUpdateNodeConfig(selectedNode.id, {
+                                  searxngEngines: e.target.value,
+                                })
+                              }
+                              className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12px] font-mono text-zinc-900 border border-black/[0.06] focus:outline-none"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={searxTesting}
+                            onClick={() =>
+                              testSearxngInstance(
+                                selectedNode.config.searxngUrl,
+                                selectedNode.config.searxngEngines
+                              )
+                            }
+                            className="w-full py-1.5 px-3 rounded-xl bg-zinc-900 text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-40 transition-colors cursor-pointer"
+                          >
+                            {searxTesting ? 'Testing SearXNG...' : 'Test SearXNG JSON API'}
+                          </button>
+                          {searxTestMsg && (
+                            <div
+                              className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-snug ${
+                                searxTestMsg.ok
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              }`}
+                            >
+                              {searxTestMsg.text}
+                            </div>
+                          )}
+                          <p className="text-[10.5px] text-zinc-500 leading-relaxed">
+                            Requires <span className="font-mono">formats: [html, json]</span> enabled under{' '}
+                            <span className="font-mono">search:</span> in your SearXNG{' '}
+                            <span className="font-mono">settings.yml</span>.
+                          </p>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <div>

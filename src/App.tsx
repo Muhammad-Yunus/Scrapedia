@@ -299,6 +299,8 @@ export default function App() {
     return {
       pipelineName,
       crawlMode: searchNode?.config.crawlMode || 'multi_source_web',
+      searxngUrl: searchNode?.config.searxngUrl || '',
+      searxngEngines: searchNode?.config.searxngEngines || '',
       searchQuery,
       targetClass,
       seedUrlsText: searchNode?.config.seedUrlsText || '',

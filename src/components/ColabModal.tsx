@@ -7,6 +7,8 @@ interface ColabModalProps {
   exportParams: {
     pipelineName: string;
     crawlMode?: string;
+    searxngUrl?: string;
+    searxngEngines?: string;
     searchQuery: string;
     targetClass: string;
     seedUrlsText?: string;

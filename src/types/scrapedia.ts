@@ -14,6 +14,7 @@ export type EdgeColor = 'sky' | 'charcoal' | 'sage' | 'rose';
 
 export type CrawlMode =
   | 'multi_source_web'
+  | 'searxng'
   | 'wikimedia_only'
   | 'openverse_only'
   | 'seed_urls'
@@ -34,6 +35,8 @@ export type DetectorMode = 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_v
 
 export interface NodeConfig {
   crawlMode?: CrawlMode;
+  searxngUrl?: string;
+  searxngEngines?: string;
   searchQuery?: string;
   targetClass?: string;
   seedUrlsText?: string;

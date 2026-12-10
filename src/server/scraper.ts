@@ -15,7 +15,9 @@ export interface SearchCandidate {
 }
 
 export interface PipelineStrategyParams {
-  crawlMode?: 'multi_source_web' | 'wikimedia_only' | 'openverse_only' | 'seed_urls' | 'local_folder_colab';
+  crawlMode?: 'multi_source_web' | 'searxng' | 'wikimedia_only' | 'openverse_only' | 'seed_urls' | 'local_folder_colab';
+  searxngUrl?: string;
+  searxngEngines?: string;
   searchQuery: string;
   targetClass: string;
   seedUrlsText?: string;
@@ -315,6 +317,235 @@ export async function extractCandidatesFromSeedUrls(
   return out;
 }
 
+export function resolveSearxngEndpointUrl(overrideUrl?: string): string {
+  return (overrideUrl || process.env.SEARXNG_URL || '').trim();
+}
+
+function buildSearxngSearchUrl(
+  baseUrlRaw: string,
+  query: string,
+  page: number,
+  engines?: string
+): URL {
+  const parsedBase = validateServiceEndpointUrl(baseUrlRaw.trim());
+  const cleanPath = parsedBase.pathname.replace(/\/+$/, '');
+  const targetPath = cleanPath.endsWith('/search') ? cleanPath : `${cleanPath}/search`;
+  const searchUrl = new URL(parsedBase.origin + targetPath);
+  searchUrl.searchParams.set('q', query);
+  searchUrl.searchParams.set('categories', 'images');
+  searchUrl.searchParams.set('format', 'json');
+  searchUrl.searchParams.set('pageno', String(Math.max(1, page)));
+  searchUrl.searchParams.set('safesearch', '0');
+  const cleanEngines = (engines || '').trim();
+  if (cleanEngines) {
+    searchUrl.searchParams.set('engines', cleanEngines);
+  }
+  return searchUrl;
+}
+
+async function fetchSearxngResponse(
+  initialUrl: URL,
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; contentType: string; json: unknown | null; origin: string }> {
+  let targetUrl = initialUrl;
+  for (let hop = 0; hop < 2; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const resp = await fetch(targetUrl.toString(), {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'ScrapediaDatasetBuilder/1.0',
+      },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) {
+        return { ok: false, status: resp.status, contentType: '', json: null, origin: targetUrl.origin };
+      }
+      targetUrl = validateServiceEndpointUrl(new URL(loc, targetUrl.toString()).toString());
+      continue;
+    }
+
+    const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+    if (!resp.ok || !ctype.includes('json')) {
+      return { ok: resp.ok, status: resp.status, contentType: ctype, json: null, origin: targetUrl.origin };
+    }
+
+    const rawText = (await resp.text()).slice(0, 2_000_000);
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      return { ok: true, status: resp.status, contentType: ctype, json: parsed, origin: targetUrl.origin };
+    } catch {
+      return { ok: false, status: resp.status, contentType: ctype, json: null, origin: targetUrl.origin };
+    }
+  }
+  return { ok: false, status: 310, contentType: '', json: null, origin: targetUrl.origin };
+}
+
+export async function testSearxngEndpoint(
+  rawUrl?: string,
+  engines?: string
+): Promise<{ ok: boolean; message: string; count?: number; engines?: string[] }> {
+  const endpoint = resolveSearxngEndpointUrl(rawUrl);
+  if (!endpoint) {
+    return {
+      ok: false,
+      message: 'SearXNG URL is required (or set SEARXNG_URL in environment).',
+    };
+  }
+
+  let searchUrl: URL;
+  try {
+    searchUrl = buildSearxngSearchUrl(endpoint, 'forklift', 1, engines);
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Invalid SearXNG URL.',
+    };
+  }
+
+  try {
+    const res = await fetchSearxngResponse(searchUrl, 9000);
+
+    if (res.status === 403) {
+      return {
+        ok: false,
+        message:
+          'SearXNG reachable (HTTP 403), but JSON format is disabled. Add "json" under search.formats in SearXNG settings.yml.',
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: `SearXNG returned HTTP ${res.status} from ${res.origin}.`,
+      };
+    }
+    if (!res.contentType.includes('json') || !res.json) {
+      return {
+        ok: false,
+        message:
+          'SearXNG returned HTML instead of JSON. Ensure "formats: [html, json]" is enabled in SearXNG settings.yml.',
+      };
+    }
+
+    const data = res.json as {
+      results?: Array<{ img_src?: string; url?: string; engine?: string }>;
+    };
+    if (!Array.isArray(data.results)) {
+      return {
+        ok: false,
+        message: 'Unexpected JSON payload from SearXNG (missing results array).',
+      };
+    }
+    const foundEngines = Array.from(
+      new Set(data.results.map((r) => r.engine).filter((e): e is string => Boolean(e)))
+    );
+    return {
+      ok: true,
+      count: data.results.length,
+      engines: foundEngines,
+      message: `SearXNG JSON API online (${data.results.length} image candidates${foundEngines.length ? ` via ${foundEngines.slice(0, 4).join(', ')}` : ''}).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message:
+        err instanceof Error
+          ? `Cannot reach SearXNG at ${searchUrl.origin}: ${err.message}`
+          : 'Cannot reach SearXNG endpoint.',
+    };
+  }
+}
+
+export async function searchSearxngImages(
+  query: string,
+  page = 1,
+  searxngUrl?: string,
+  engines?: string
+): Promise<SearchCandidate[]> {
+  const endpoint = resolveSearxngEndpointUrl(searxngUrl);
+  if (!endpoint) return [];
+
+  let searchUrl: URL;
+  try {
+    searchUrl = buildSearxngSearchUrl(endpoint, query, page, engines);
+  } catch {
+    return [];
+  }
+
+  try {
+    const res = await fetchSearxngResponse(searchUrl, 11000);
+    if (!res.ok || !res.json) return [];
+
+    const data = res.json as {
+      results?: Array<{
+        img_src?: string;
+        thumbnail_src?: string;
+        url?: string;
+        title?: string;
+        engine?: string;
+        resolution?: string;
+      }>;
+    };
+
+    const out: SearchCandidate[] = [];
+    const seen = new Set<string>();
+
+    for (const item of data.results || []) {
+      const candidateRaw =
+        item.img_src ||
+        (item.url && /\.(jpe?g|png|webp)(\?|$)/i.test(item.url) ? item.url : undefined);
+      if (!candidateRaw) continue;
+
+      try {
+        const parsedImg = validateExternalImageUrl(candidateRaw);
+        const imgUrlStr = parsedImg.toString();
+        if (seen.has(imgUrlStr)) continue;
+
+        let thumbStr = imgUrlStr;
+        if (item.thumbnail_src) {
+          try {
+            thumbStr = validateExternalImageUrl(item.thumbnail_src).toString();
+          } catch {
+            thumbStr = imgUrlStr;
+          }
+        }
+
+        let width = 800;
+        let height = 600;
+        if (typeof item.resolution === 'string') {
+          const match = item.resolution.match(/(\d+)\s*[x×]\s*(\d+)/i);
+          if (match) {
+            width = Number(match[1]) || 800;
+            height = Number(match[2]) || 600;
+          }
+        }
+
+        seen.add(imgUrlStr);
+        out.push({
+          url: imgUrlStr,
+          thumbUrl: thumbStr,
+          title: item.title || `searxng_${item.engine || 'image'}`,
+          domain: parsedImg.hostname,
+          width,
+          height,
+          mime: 'image/jpeg',
+        });
+      } catch {
+        continue;
+      }
+    }
+
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function searchImagesBatch(
   query: string,
   iteration: number,
@@ -322,6 +553,8 @@ export async function searchImagesBatch(
   crawlOptions?: {
     crawlMode?: string;
     seedUrlsText?: string;
+    searxngUrl?: string;
+    searxngEngines?: string;
   }
 ): Promise<SearchCandidate[]> {
   const mode = crawlOptions?.crawlMode || 'multi_source_web';
@@ -337,19 +570,33 @@ export async function searchImagesBatch(
 
   const variants = buildQueryVariations(query, strategyMode);
   const activeQuery = variants[iteration % variants.length];
-  const offset = Math.floor(iteration / variants.length) * 25;
+  const round = Math.floor(iteration / variants.length);
+  const offset = round * 25;
 
-  const [wiki, openverse] = await Promise.all([
+  if (mode === 'searxng') {
+    return searchSearxngImages(
+      activeQuery,
+      round + 1,
+      crawlOptions?.searxngUrl,
+      crawlOptions?.searxngEngines
+    );
+  }
+
+  const resolvedSearxng = resolveSearxngEndpointUrl(crawlOptions?.searxngUrl);
+  const [wiki, openverse, searxng] = await Promise.all([
     mode === 'openverse_only'
       ? Promise.resolve([])
       : searchWikimediaCommons(activeQuery, offset, 25),
     mode === 'wikimedia_only'
       ? Promise.resolve([])
-      : searchOpenverseImages(activeQuery, Math.floor(iteration / variants.length) + 1, 15),
+      : searchOpenverseImages(activeQuery, round + 1, 15),
+    mode === 'multi_source_web' && resolvedSearxng
+      ? searchSearxngImages(activeQuery, round + 1, resolvedSearxng, crawlOptions?.searxngEngines)
+      : Promise.resolve([]),
   ]);
 
   const deduped = new Map<string, SearchCandidate>();
-  for (const c of [...wiki, ...openverse]) {
+  for (const c of [...searxng, ...wiki, ...openverse]) {
     if (!deduped.has(c.url)) {
       deduped.set(c.url, c);
     }

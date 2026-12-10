@@ -27,8 +27,10 @@ import {
   evaluateCandidate,
   PipelineStageFlags,
   PipelineStrategyParams,
+  resolveSearxngEndpointUrl,
   searchImagesBatch,
   testColabWorkerHealth,
+  testSearxngEndpoint,
 } from './src/server/scraper.ts';
 import {
   checkHuggingFaceSamStatus,
@@ -504,8 +506,17 @@ async function startServer() {
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       hfTokenEnvConfigured: Boolean((process.env.HF_TOKEN || '').trim()),
+      searxngEnvConfigured: Boolean(resolveSearxngEndpointUrl()),
       localPython,
     });
+  });
+
+  app.post('/api/searxng/test', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const searxngUrl = typeof req.body?.searxngUrl === 'string' ? req.body.searxngUrl : undefined;
+    const searxngEngines =
+      typeof req.body?.searxngEngines === 'string' ? req.body.searxngEngines : undefined;
+    const result = await testSearxngEndpoint(searxngUrl, searxngEngines);
+    res.json(result);
   });
 
   app.post('/api/sam/test-local', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -748,13 +759,20 @@ async function startServer() {
       const crawlMode = params.crawlMode || 'multi_source_web';
       if (crawlMode === 'local_folder_colab') {
         throw new Error(
-          `Crawl mode is set to "Local Folder (Colab)". Web server cannot access your local/Google Drive directory "${params.localFolderPath || '/content/raw_images'}". Export the Colab CUDA script and run it in Google Colab, or switch Crawl Source to Web Search / Seed URLs.`
+          `Crawl mode is set to "Local Folder (Colab)". Web server cannot access your local/Google Drive directory "${params.localFolderPath || '/content/raw_images'}". Export the Colab CUDA script and run it in Google Colab, or switch Crawl Source to Web Search / SearXNG / Seed URLs.`
         );
       }
       if (crawlMode === 'seed_urls' && !params.seedUrlsText?.trim()) {
         throw new Error(
           'Crawl mode is set to "Seed URLs / Directory Index", but no URLs are configured in the Image Search node.'
         );
+      }
+      if (crawlMode === 'searxng') {
+        const searxCheck = await testSearxngEndpoint(params.searxngUrl, params.searxngEngines);
+        if (!searxCheck.ok) {
+          throw new Error(`SearXNG crawl check failed: ${searxCheck.message}`);
+        }
+        pushLog(searxCheck.message);
       }
 
       pushLog(
@@ -778,6 +796,8 @@ async function startServer() {
           {
             crawlMode,
             seedUrlsText: params.seedUrlsText,
+            searxngUrl: params.searxngUrl,
+            searxngEngines: params.searxngEngines,
           }
         );
         searchedCount += candidates.length;

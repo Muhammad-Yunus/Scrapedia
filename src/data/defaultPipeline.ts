@@ -105,6 +105,8 @@ export interface ProjectGeneratorInput {
   targetClass: string;
   searchQuery: string;
   crawlMode: CrawlMode;
+  searxngUrl?: string;
+  searxngEngines?: string;
   seedUrlsText?: string;
   localFolderPath?: string;
   targetCount: number;
@@ -134,7 +136,9 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
       ? 'Seed URLs'
       : input.crawlMode === 'local_folder_colab'
         ? 'Colab folder'
-        : `Query ${input.targetClass}`;
+        : input.crawlMode === 'searxng'
+          ? `SearXNG ${input.targetClass}`
+          : `Query ${input.targetClass}`;
 
   const samSubtitle =
     input.detectorMode === 'gemini_vision'
@@ -154,6 +158,8 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
       y: 72,
       config: {
         crawlMode: input.crawlMode,
+        searxngUrl: input.searxngUrl || '',
+        searxngEngines: input.searxngEngines || '',
         searchQuery: input.searchQuery,
         targetClass: input.targetClass,
         seedUrlsText: input.seedUrlsText || '',

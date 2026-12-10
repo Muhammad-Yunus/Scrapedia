@@ -1245,6 +1245,7 @@ export default function App() {
               targetClass={derivedParams.targetClass}
               authToken={authToken}
               geminiConfigured={geminiConfigured}
+              activeRustfsId={activeRustfs?.id ?? null}
               rustfsConnectionStatus={rustfsConnectionStatus}
               onOpenRustfsModal={() => setRustfsOpen(true)}
               onOpenColabModal={() => setColabOpen(true)}
@@ -1290,7 +1291,21 @@ export default function App() {
         authToken={authToken}
         configs={rustfsConfigs}
         activeConfigId={activeRustfsId}
-        onSelectConfig={setActiveRustfsId}
+        envRustfsStatus={envRustfsStatus}
+        onSelectConfig={(id) => {
+          setActiveRustfsId(id);
+          const chosen = rustfsConfigs.find((c) => c.id === id);
+          if (chosen?.bucket) {
+            setNodes((prev) =>
+              prev.map((n) =>
+                n.kind === 'rustfs_upload' &&
+                (!n.config.rustfsBucket || n.config.rustfsBucket === 'scrapedia-datasets')
+                  ? { ...n, config: { ...n.config, rustfsBucket: chosen.bucket } }
+                  : n
+              )
+            );
+          }
+        }}
         onRefreshConfigs={async () => {
           if (authToken) await refreshUserData(authToken);
         }}

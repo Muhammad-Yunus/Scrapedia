@@ -118,14 +118,40 @@ interface LocalStoreData {
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.join(DATA_DIR, 'scrapedia-store.json');
 
-const FALLBACK_KEY = crypto.randomBytes(32);
+const CREDENTIAL_KEY_PATH = path.join(DATA_DIR, '.credential-key');
+let cachedFallbackKey: Buffer | null = null;
 
 function getEncryptionKey(): Buffer {
   const envKey = process.env.CREDENTIAL_ENCRYPTION_KEY;
   if (envKey && envKey.length >= 16) {
     return crypto.createHash('sha256').update(envKey).digest();
   }
-  return FALLBACK_KEY;
+  if (cachedFallbackKey) return cachedFallbackKey;
+  try {
+    if (fs.existsSync(CREDENTIAL_KEY_PATH)) {
+      const raw = fs.readFileSync(CREDENTIAL_KEY_PATH, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(raw)) {
+        cachedFallbackKey = Buffer.from(raw, 'hex');
+        return cachedFallbackKey;
+      }
+    }
+  } catch {
+    // fall through to create new local key
+  }
+  const generated = crypto.randomBytes(32);
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(CREDENTIAL_KEY_PATH, generated.toString('hex'), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch {
+    // ignore read-only fs
+  }
+  cachedFallbackKey = generated;
+  return generated;
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -136,10 +162,10 @@ export function encryptSecret(plaintext: string): string {
   return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptSecret(payload: string): string {
+export function tryDecryptSecret(payload: string): { ok: boolean; value: string } {
   try {
     const [ivHex, tagHex, encHex] = payload.split(':');
-    if (!ivHex || !tagHex || !encHex) return '';
+    if (!ivHex || !tagHex || !encHex) return { ok: false, value: '' };
     const decipher = crypto.createDecipheriv(
       'aes-256-gcm',
       getEncryptionKey(),
@@ -150,10 +176,15 @@ export function decryptSecret(payload: string): string {
       decipher.update(Buffer.from(encHex, 'hex')),
       decipher.final(),
     ]);
-    return decrypted.toString('utf8');
+    const value = decrypted.toString('utf8');
+    return { ok: value.length > 0, value };
   } catch {
-    return '';
+    return { ok: false, value: '' };
   }
+}
+
+export function decryptSecret(payload: string): string {
+  return tryDecryptSecret(payload).value;
 }
 
 export function maskAccessKey(val: string): string {
@@ -659,6 +690,7 @@ export const repo = {
   async listRustfsConfigs(userId: number): Promise<RustfsConfigRecord[]> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db
         .select()
         .from(rustfsConfigs)
@@ -667,12 +699,15 @@ export const repo = {
       return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
     }
     const store = readLocalStore();
-    return store.rustfsConfigs.filter((c) => c.userId === userId);
+    return store.rustfsConfigs
+      .filter((c) => c.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   },
 
   async getRustfsConfig(userId: number, id: number): Promise<RustfsConfigRecord | null> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db
         .select()
         .from(rustfsConfigs)
@@ -701,6 +736,7 @@ export const repo = {
     const secretKeyEncrypted = encryptSecret(input.secretKey);
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const inserted = await db
         .insert(rustfsConfigs)
         .values({
@@ -736,9 +772,72 @@ export const repo = {
     return record;
   },
 
+  async updateRustfsConfig(
+    userId: number,
+    id: number,
+    input: {
+      name?: string;
+      endpoint?: string;
+      region?: string;
+      bucket?: string;
+      accessKey?: string;
+      secretKey?: string;
+      prefix?: string;
+      useSsl?: boolean;
+    }
+  ): Promise<RustfsConfigRecord | null> {
+    const existing = await this.getRustfsConfig(userId, id);
+    if (!existing) return null;
+
+    const nextEndpoint = input.endpoint !== undefined ? input.endpoint : existing.endpoint;
+    const nextSecretEnc =
+      input.secretKey && input.secretKey.trim().length > 0
+        ? encryptSecret(input.secretKey.trim())
+        : existing.secretKeyEncrypted;
+
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const updated = await db
+        .update(rustfsConfigs)
+        .set({
+          name: input.name !== undefined ? input.name : existing.name,
+          endpoint: nextEndpoint,
+          region: input.region !== undefined ? input.region : existing.region,
+          bucket: input.bucket !== undefined ? input.bucket : existing.bucket,
+          accessKey: input.accessKey !== undefined ? input.accessKey : existing.accessKey,
+          secretKeyEncrypted: nextSecretEnc,
+          prefix: input.prefix !== undefined ? input.prefix : existing.prefix,
+          useSsl: input.useSsl !== undefined ? input.useSsl : nextEndpoint.startsWith('https://'),
+        })
+        .where(and(eq(rustfsConfigs.id, id), eq(rustfsConfigs.userId, userId)))
+        .returning();
+      if (!updated[0]) return null;
+      return { ...updated[0], createdAt: updated[0].createdAt.toISOString() };
+    }
+
+    const store = readLocalStore();
+    const idx = store.rustfsConfigs.findIndex((c) => c.id === id && c.userId === userId);
+    if (idx === -1) return null;
+    store.rustfsConfigs[idx] = {
+      ...store.rustfsConfigs[idx],
+      name: input.name !== undefined ? input.name : existing.name,
+      endpoint: nextEndpoint,
+      region: input.region !== undefined ? input.region : existing.region,
+      bucket: input.bucket !== undefined ? input.bucket : existing.bucket,
+      accessKey: input.accessKey !== undefined ? input.accessKey : existing.accessKey,
+      secretKeyEncrypted: nextSecretEnc,
+      prefix: input.prefix !== undefined ? input.prefix : existing.prefix,
+      useSsl: input.useSsl !== undefined ? input.useSsl : nextEndpoint.startsWith('https://'),
+    };
+    writeLocalStore(store);
+    return store.rustfsConfigs[idx];
+  },
+
   async deleteRustfsConfig(userId: number, id: number): Promise<boolean> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const deleted = await db
         .delete(rustfsConfigs)
         .where(and(eq(rustfsConfigs.id, id), eq(rustfsConfigs.userId, userId)))

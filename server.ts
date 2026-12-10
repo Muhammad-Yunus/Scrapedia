@@ -4,7 +4,7 @@ import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { isPostgresConfigured } from './src/db/index.ts';
-import { decryptSecret, maskAccessKey, repo } from './src/db/repository.ts';
+import { maskAccessKey, repo, tryDecryptSecret } from './src/db/repository.ts';
 import {
   AuthenticatedRequest,
   createSessionToken,
@@ -19,6 +19,7 @@ import {
 } from './src/server/colabTemplate.ts';
 import {
   deleteObjectsFromRustfs,
+  normalizeRustfsEndpoint,
   RustfsConnection,
   testRustfsConnection,
   uploadDatasetArtifactToRustfs,
@@ -40,7 +41,6 @@ import {
   getLocalSearxngStatus,
   isLocalSearxngInstalled,
 } from './src/server/localSearxng.ts';
-import { validateServiceEndpointUrl } from './src/server/ssrf.ts';
 
 function sanitizeNodesForStorage(nodesRaw: unknown) {
   if (!Array.isArray(nodesRaw)) return [];
@@ -306,17 +306,21 @@ async function startServer() {
     try {
       const rows = await repo.listRustfsConfigs(req.user!.id);
       res.json({
-        configs: rows.map((c) => ({
-          id: c.id,
-          name: c.name,
-          endpoint: c.endpoint,
-          region: c.region,
-          bucket: c.bucket,
-          accessKeyMasked: maskAccessKey(c.accessKey),
-          prefix: c.prefix,
-          useSsl: c.useSsl,
-          createdAt: c.createdAt,
-        })),
+        configs: rows.map((c) => {
+          const dec = tryDecryptSecret(c.secretKeyEncrypted);
+          return {
+            id: c.id,
+            name: c.name,
+            endpoint: c.endpoint,
+            region: c.region,
+            bucket: c.bucket,
+            accessKeyMasked: maskAccessKey(c.accessKey),
+            prefix: c.prefix,
+            useSsl: c.useSsl,
+            needsKeyReentry: !dec.ok,
+            createdAt: c.createdAt,
+          };
+        }),
       });
     } catch (err) {
       console.error('List RustFS configs error:', err);
@@ -327,22 +331,22 @@ async function startServer() {
   app.post('/api/rustfs-configs', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const name = String(req.body?.name || 'Primary RustFS').slice(0, 80);
-      const endpoint = String(req.body?.endpoint || '').trim();
-      const region = String(req.body?.region || 'us-east-1').trim();
+      const rawEndpoint = String(req.body?.endpoint || '').trim();
+      const region = String(req.body?.region || 'us-east-1').trim() || 'us-east-1';
       const bucket = String(req.body?.bucket || '').trim();
       const accessKey = String(req.body?.accessKey || '').trim();
       const secretKey = String(req.body?.secretKey || '').trim();
       const prefix = String(req.body?.prefix || 'datasets/').trim();
-      const useSsl = Boolean(req.body?.useSsl ?? endpoint.startsWith('https://'));
 
-      if (!endpoint || !bucket || !accessKey || !secretKey) {
+      if (!rawEndpoint || !bucket || !accessKey || !secretKey) {
         res.status(400).json({
           error: 'Endpoint, bucket, access key, and secret key are required.',
         });
         return;
       }
 
-      validateServiceEndpointUrl(endpoint);
+      const endpoint = normalizeRustfsEndpoint(rawEndpoint);
+      const useSsl = Boolean(req.body?.useSsl ?? endpoint.startsWith('https://'));
 
       const saved = await repo.saveRustfsConfig(req.user!.id, {
         name,
@@ -365,11 +369,91 @@ async function startServer() {
           accessKeyMasked: maskAccessKey(saved.accessKey),
           prefix: saved.prefix,
           useSsl: saved.useSsl,
+          needsKeyReentry: false,
           createdAt: saved.createdAt,
         },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to save RustFS configuration.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.put('/api/rustfs-configs/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id)) {
+        res.status(400).json({ error: 'Invalid configuration ID.' });
+        return;
+      }
+      const existing = await repo.getRustfsConfig(req.user!.id, id);
+      if (!existing) {
+        res.status(404).json({ error: 'RustFS configuration not found.' });
+        return;
+      }
+
+      const rawEndpoint =
+        req.body?.endpoint !== undefined ? String(req.body.endpoint).trim() : existing.endpoint;
+      const endpoint = normalizeRustfsEndpoint(rawEndpoint);
+      const name =
+        req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 80) : existing.name;
+      const region =
+        req.body?.region !== undefined
+          ? String(req.body.region).trim() || 'us-east-1'
+          : existing.region;
+      const bucket =
+        req.body?.bucket !== undefined ? String(req.body.bucket).trim() : existing.bucket;
+      const accessKey =
+        req.body?.accessKey !== undefined ? String(req.body.accessKey).trim() : existing.accessKey;
+      const secretKey =
+        req.body?.secretKey !== undefined ? String(req.body.secretKey).trim() : '';
+      const prefix =
+        req.body?.prefix !== undefined ? String(req.body.prefix).trim() : existing.prefix;
+
+      if (!bucket || !accessKey) {
+        res.status(400).json({ error: 'Bucket and access key cannot be empty.' });
+        return;
+      }
+
+      const existingDec = tryDecryptSecret(existing.secretKeyEncrypted);
+      if (!secretKey && !existingDec.ok) {
+        res.status(400).json({
+          error: 'Secret key is required because the previous stored secret key could not be decrypted.',
+        });
+        return;
+      }
+
+      const updated = await repo.updateRustfsConfig(req.user!.id, id, {
+        name: name || existing.name,
+        endpoint,
+        region,
+        bucket,
+        accessKey,
+        secretKey: secretKey || undefined,
+        prefix,
+        useSsl: endpoint.startsWith('https://'),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'RustFS configuration not found.' });
+        return;
+      }
+      const dec = tryDecryptSecret(updated.secretKeyEncrypted);
+      res.json({
+        config: {
+          id: updated.id,
+          name: updated.name,
+          endpoint: updated.endpoint,
+          region: updated.region,
+          bucket: updated.bucket,
+          accessKeyMasked: maskAccessKey(updated.accessKey),
+          prefix: updated.prefix,
+          useSsl: updated.useSsl,
+          needsKeyReentry: !dec.ok,
+          createdAt: updated.createdAt,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to update RustFS configuration.';
       res.status(400).json({ error: message });
     }
   });
@@ -417,7 +501,7 @@ async function startServer() {
       rustfsPrefix: typeof req.body?.prefix === 'string' ? req.body.prefix : undefined,
     });
     if (!conn) {
-      res.status(400).json({ ok: false, message: 'No RustFS environment variables configured.' });
+      res.json({ ok: false, message: 'No RustFS environment variables configured.' });
       return;
     }
     const result = await testRustfsConnection(conn);
@@ -430,15 +514,29 @@ async function startServer() {
       if (req.body?.configId) {
         const stored = await repo.getRustfsConfig(req.user!.id, Number(req.body.configId));
         if (!stored) {
-          res.status(404).json({ error: 'RustFS configuration not found.' });
+          res.json({ ok: false, message: 'Saved RustFS configuration not found.' });
           return;
         }
+        const dec = tryDecryptSecret(stored.secretKeyEncrypted);
+        if (!dec.ok) {
+          res.json({
+            ok: false,
+            needsKeyReentry: true,
+            message:
+              'Stored Secret Key could not be decrypted (server encryption key changed). Click "Edit" on this saved target to re-save your Secret Key.',
+          });
+          return;
+        }
+        const bucketOverride =
+          typeof req.body?.bucket === 'string' && req.body.bucket.trim()
+            ? req.body.bucket.trim()
+            : stored.bucket;
         conn = {
           endpoint: stored.endpoint,
           region: stored.region,
-          bucket: stored.bucket,
+          bucket: bucketOverride,
           accessKey: stored.accessKey,
-          secretKey: decryptSecret(stored.secretKeyEncrypted),
+          secretKey: dec.value,
           prefix: stored.prefix,
         };
       } else {
@@ -455,7 +553,7 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Connection test failed.';
-      res.status(400).json({ ok: false, message });
+      res.json({ ok: false, message });
     }
   });
 
@@ -476,13 +574,23 @@ async function startServer() {
         stored = allConfigs[0] ?? null;
       }
       if (stored) {
+        const dec = tryDecryptSecret(stored.secretKeyEncrypted);
+        const effectiveBucket =
+          overrideBucket && overrideBucket !== 'scrapedia-datasets'
+            ? overrideBucket
+            : overrideBucket || stored.bucket;
         return {
           endpoint: stored.endpoint,
           region: stored.region,
-          bucket: overrideBucket || stored.bucket,
+          bucket: stored.bucket && (!overrideBucket || overrideBucket === 'scrapedia-datasets')
+            ? stored.bucket
+            : effectiveBucket,
           accessKey: stored.accessKey,
-          secretKey: decryptSecret(stored.secretKeyEncrypted),
+          secretKey: dec.value,
           prefix: overridePrefix || stored.prefix,
+          decryptError: dec.ok
+            ? undefined
+            : `Stored Secret Key for "${stored.name}" could not be decrypted after server restart. Open RustFS Storage settings and click Edit to re-enter your Secret Key.`,
         };
       }
     }
@@ -492,10 +600,14 @@ async function startServer() {
       process.env.RUSTFS_ACCESS_KEY &&
       process.env.RUSTFS_SECRET_KEY
     ) {
+      const envBucket = process.env.RUSTFS_BUCKET || 'scrapedia-datasets';
       return {
         endpoint: process.env.RUSTFS_ENDPOINT,
         region: process.env.RUSTFS_REGION || 'us-east-1',
-        bucket: overrideBucket || process.env.RUSTFS_BUCKET || 'scrapedia-datasets',
+        bucket:
+          overrideBucket && overrideBucket !== 'scrapedia-datasets'
+            ? overrideBucket
+            : envBucket || overrideBucket || 'scrapedia-datasets',
         accessKey: process.env.RUSTFS_ACCESS_KEY,
         secretKey: process.env.RUSTFS_SECRET_KEY,
         prefix: overridePrefix || 'datasets/',

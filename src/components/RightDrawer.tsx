@@ -39,6 +39,7 @@ interface RightDrawerProps {
   targetClass: string;
   authToken: string | null;
   geminiConfigured: boolean;
+  activeRustfsId?: number | null;
   rustfsConnectionStatus?: { connected: boolean; label: string };
   onOpenRustfsModal?: () => void;
   onOpenColabModal?: () => void;
@@ -60,6 +61,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   targetClass,
   authToken,
   geminiConfigured,
+  activeRustfsId,
   rustfsConnectionStatus,
   onOpenRustfsModal,
   onOpenColabModal,
@@ -85,6 +87,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   } | null>(null);
   const [searxTesting, setSearxTesting] = useState(false);
   const [searxTestMsg, setSearxTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [rustfsTesting, setRustfsTesting] = useState(false);
+  const [rustfsTestMsg, setRustfsTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [connectTargetId, setConnectTargetId] = useState('');
 
   const testColabWorker = async (url: string) => {
@@ -195,6 +199,39 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       setSearxTestMsg({ ok: false, text: 'Unable to reach SearXNG test endpoint.' });
     } finally {
       setSearxTesting(false);
+    }
+  };
+
+  const testRustfsConnectionFromInspector = async (bucketOverride?: string) => {
+    setRustfsTesting(true);
+    setRustfsTestMsg(null);
+    try {
+      const cleanBucket = bucketOverride?.trim();
+      const useSaved = Boolean(activeRustfsId && authToken);
+      const resp = await fetch(
+        useSaved ? '/api/rustfs-configs/test' : '/api/rustfs-configs/test-env',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(useSaved && authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify(
+            useSaved
+              ? { configId: activeRustfsId, ...(cleanBucket ? { bucket: cleanBucket } : {}) }
+              : { ...(cleanBucket ? { bucket: cleanBucket } : {}) }
+          ),
+        }
+      );
+      const data = (await resp.json()) as { ok?: boolean; message?: string };
+      setRustfsTestMsg({
+        ok: Boolean(data.ok),
+        text: data.message || (data.ok ? 'Connected to RustFS.' : 'RustFS check failed.'),
+      });
+    } catch {
+      setRustfsTestMsg({ ok: false, text: 'Unable to reach RustFS test endpoint.' });
+    } finally {
+      setRustfsTesting(false);
     }
   };
 
@@ -1073,14 +1110,39 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       {rustfsConnectionStatus?.label ||
                         'Configure Endpoint, Access Key, and Secret Key to upload objects to RustFS.'}
                     </div>
-                    {onOpenRustfsModal && (
-                      <button
-                        type="button"
-                        onClick={onOpenRustfsModal}
-                        className="w-full py-1.5 px-3 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 transition-colors cursor-pointer"
+                    <div className="flex gap-1.5">
+                      {rustfsConnectionStatus?.connected && (
+                        <button
+                          type="button"
+                          disabled={rustfsTesting}
+                          onClick={() =>
+                            void testRustfsConnectionFromInspector(selectedNode.config.rustfsBucket)
+                          }
+                          className="py-1.5 px-3 rounded-lg bg-white border border-black/[0.1] text-zinc-900 text-[11.5px] font-medium hover:bg-zinc-50 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {rustfsTesting ? 'Testing...' : 'Test'}
+                        </button>
+                      )}
+                      {onOpenRustfsModal && (
+                        <button
+                          type="button"
+                          onClick={onOpenRustfsModal}
+                          className="flex-1 py-1.5 px-3 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 transition-colors cursor-pointer"
+                        >
+                          Configure RustFS Endpoint &amp; Keys
+                        </button>
+                      )}
+                    </div>
+                    {rustfsTestMsg && (
+                      <div
+                        className={`text-[11px] px-2.5 py-1.5 rounded-lg border break-words ${
+                          rustfsTestMsg.ok
+                            ? 'bg-emerald-100/80 border-emerald-300 text-emerald-950'
+                            : 'bg-rose-50 border-rose-200 text-rose-800'
+                        }`}
                       >
-                        Configure RustFS Endpoint &amp; Keys
-                      </button>
+                        {rustfsTestMsg.text}
+                      </div>
                     )}
                   </div>
                 </div>

@@ -131,6 +131,7 @@ export interface RustfsConfigSummary {
   accessKeyMasked: string;
   prefix: string;
   useSsl: boolean;
+  needsKeyReentry?: boolean;
   createdAt: string;
 }
 

@@ -24,6 +24,7 @@ export interface NodeConfig {
   cropMode?: 'letterbox' | 'sam_bbox_crop' | 'center_crop';
   blurThreshold?: number;
   samModel?: 'sam3.1_hiera_large' | 'sam3.1_hiera_base_plus' | 'sam3.1_hiera_tiny';
+  detectorMode?: 'colab_sam3_cuda' | 'gemini_vision';
   samConfidenceThreshold?: number;
   minAreaRatio?: number;
   maxAreaRatio?: number;
@@ -68,6 +69,7 @@ export interface DatasetItem {
   labelClass: string;
   qualityStatus: 'passed' | 'rejected';
   rejectReason: string | null;
+  verifierMode?: 'colab_sam3_cuda' | 'gemini_vision' | 'none';
   rustfsObjectKey: string | null;
   previewUrl: string;
   createdAt: string;

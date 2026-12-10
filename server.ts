@@ -24,8 +24,10 @@ import {
 } from './src/server/rustfs.ts';
 import {
   evaluateCandidate,
+  PipelineStageFlags,
   PipelineStrategyParams,
   searchImagesBatch,
+  testColabWorkerHealth,
 } from './src/server/scraper.ts';
 import { validateServiceEndpointUrl } from './src/server/ssrf.ts';
 
@@ -402,15 +404,117 @@ async function startServer() {
     return null;
   }
 
+  app.get('/api/detector/status', (_req, res) => {
+    res.json({
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
+  app.post('/api/colab/test-worker', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const workerUrl = String(req.body?.workerUrl || '').trim();
+    if (!workerUrl) {
+      res.status(400).json({ ok: false, message: 'Colab CUDA Worker URL is required.' });
+      return;
+    }
+    const result = await testColabWorkerHealth(workerUrl);
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  interface GraphNodeInput {
+    id: string;
+    kind: string;
+  }
+  interface GraphEdgeInput {
+    source: string;
+    target: string;
+  }
+
+  function resolveGraphAndStageFlags(
+    nodesRaw: unknown,
+    edgesRaw: unknown
+  ): { ok: true; stageFlags: PipelineStageFlags } | { ok: false; error: string } {
+    const nodes = Array.isArray(nodesRaw) ? (nodesRaw as GraphNodeInput[]) : [];
+    const edges = Array.isArray(edgesRaw) ? (edgesRaw as GraphEdgeInput[]) : [];
+
+    if (nodes.length === 0) {
+      return {
+        ok: false,
+        error: 'Pipeline canvas has no nodes. Add Image Search and Extract & Fetch nodes first.',
+      };
+    }
+
+    const nodeById = new Map<string, GraphNodeInput>();
+    for (const n of nodes) {
+      if (n && typeof n.id === 'string' && typeof n.kind === 'string') {
+        nodeById.set(n.id, n);
+      }
+    }
+
+    const searchNodes = nodes.filter((n) => n.kind === 'image_search');
+    if (searchNodes.length === 0) {
+      return {
+        ok: false,
+        error: 'An "Image Search" trigger node is required to run the pipeline.',
+      };
+    }
+
+    const adj = new Map<string, string[]>();
+    for (const e of edges) {
+      if (!e || typeof e.source !== 'string' || typeof e.target !== 'string') continue;
+      if (!adj.has(e.source)) adj.set(e.source, []);
+      adj.get(e.source)!.push(e.target);
+    }
+
+    const visited = new Set<string>();
+    const queue = searchNodes.map((n) => n.id);
+    for (const id of queue) visited.add(id);
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const nextId of adj.get(curr) || []) {
+        if (!visited.has(nextId) && nodeById.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+
+    const reachableKinds = new Set<string>();
+    for (const id of visited) {
+      const node = nodeById.get(id);
+      if (node) reachableKinds.add(node.kind);
+    }
+
+    if (!reachableKinds.has('extract_fetch')) {
+      return {
+        ok: false,
+        error: 'Connect "Image Search" to an "Extract & Fetch" node to download images.',
+      };
+    }
+
+    return {
+      ok: true,
+      stageFlags: {
+        preprocessEnabled: reachableKinds.has('opencv_preprocess'),
+        samEnabled: reachableKinds.has('sam_detect'),
+        qualityGateEnabled: reachableKinds.has('quality_gate'),
+        loopEnabled: reachableKinds.has('loop_strategy'),
+        packEnabled: reachableKinds.has('yolo_pack'),
+        uploadEnabled: reachableKinds.has('rustfs_upload'),
+      },
+    };
+  }
+
   // ==========================================
   // 4. Pipeline Execution Engine (SSE Streaming)
   // ==========================================
   async function streamPipelineExecution(
     res: express.Response,
     params: PipelineStrategyParams,
+    stageFlags: PipelineStageFlags,
     options: {
-      userId: number | null;
-      pipelineId: number | null;
+      userId: number;
+      pipelineId: number;
       rustfsConn: RustfsConnection | null;
     }
   ) {
@@ -423,20 +527,32 @@ async function startServer() {
     };
 
     const previewCap = Math.min(params.targetCount, Number(params.batchSize || 12), 24);
-    let runId: number | null = null;
+    const maxLoopIterations = stageFlags.loopEnabled
+      ? Math.min(params.maxIterations || 4, 4)
+      : 1;
+    const detectorMode = params.detectorMode || 'colab_sam3_cuda';
 
-    if (options.userId && options.pipelineId) {
-      const run = await repo.createScrapeRun(options.userId, {
-        pipelineId: options.pipelineId,
-        searchQuery: params.searchQuery,
-        targetCount: params.targetCount,
-        cudaDevice: params.colabWorkerUrl ? 'colab-remote-cuda' : 'cpu-preview-gate',
-      });
-      runId = run.id;
-    }
+    const run = await repo.createScrapeRun(options.userId, {
+      pipelineId: options.pipelineId,
+      searchQuery: params.searchQuery,
+      targetCount: params.targetCount,
+      cudaDevice:
+        detectorMode === 'colab_sam3_cuda' ? 'colab-remote-cuda' : 'gemini-vision-api',
+    });
+    const runId = run.id;
 
-    const seenHashes = new Set<string>();
+    const seenSha256 = new Set<string>();
+    const seenDHashes: bigint[] = [];
     const logs: string[] = [];
+    const cocoImages: Array<{ id: number; file_name: string; width: number; height: number }> = [];
+    const cocoAnnotations: Array<{
+      id: number;
+      image_id: number;
+      category_id: number;
+      bbox: [number, number, number, number];
+      area: number;
+      iscrowd: number;
+    }> = [];
     let searchedCount = 0;
     let downloadedCount = 0;
     let preprocessedCount = 0;
@@ -455,36 +571,52 @@ async function startServer() {
       pushLog(
         `Starting Scrapedia pipeline for "${params.targetClass}" (batch target: ${previewCap} / dataset goal: ${params.targetCount})`
       );
+      pushLog(
+        `Active graph stages: Search -> Extract${stageFlags.preprocessEnabled ? ' -> Preprocess(Sharp)' : ''}${stageFlags.samEnabled ? ' -> SAM/Vision Detect' : ''}${stageFlags.qualityGateEnabled ? ' -> Quality Gate' : ''}${stageFlags.packEnabled ? ` -> Pack(${params.annotationFormat || 'yolo_txt'})` : ''}${stageFlags.uploadEnabled ? ' -> RustFS Store' : ''}`
+      );
 
-      if (params.colabWorkerUrl) {
-        pushLog(`Verifier: Remote Colab SAM 3.1 CUDA (${params.colabWorkerUrl})`);
-      } else if (process.env.GEMINI_API_KEY) {
-        pushLog(
-          'Verifier: Gemini Vision quality gate (preview fallback — export Colab notebook for native SAM 3.1 CUDA)'
-        );
-      } else {
-        pushLog(
-          'Verifier: Heuristic metadata & sharpness gate (no Colab worker or GEMINI_API_KEY configured)'
-        );
-      }
-
-      if (options.rustfsConn) {
-        const preflight = await testRustfsConnection(options.rustfsConn);
-        const cleanPref = options.rustfsConn.prefix.replace(/^\/+/, '');
-        if (preflight.ok) {
-          pushLog(
-            `RustFS connected -> s3://${options.rustfsConn.bucket}/${cleanPref} (${options.rustfsConn.endpoint})`
-          );
+      // Strict Pre-Flight Checks (Zero Dummy Fallbacks)
+      if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
+        if (detectorMode === 'colab_sam3_cuda') {
+          if (!params.colabWorkerUrl?.trim()) {
+            throw new Error(
+              'SAM 3.1 CUDA Worker URL is not configured in the "SAM 3.1 Detect" node. Paste your Google Colab worker URL or switch Detector Engine to Gemini Vision.'
+            );
+          }
+          const workerHealth = await testColabWorkerHealth(params.colabWorkerUrl);
+          if (!workerHealth.ok) {
+            throw new Error(`Colab SAM 3.1 CUDA worker check failed: ${workerHealth.message}`);
+          }
+          pushLog(workerHealth.message);
         } else {
-          pushLog(`RustFS preflight failed: ${preflight.message}`);
+          if (!process.env.GEMINI_API_KEY) {
+            throw new Error(
+              'Detector Engine is set to Gemini Vision, but GEMINI_API_KEY is not configured on the server.'
+            );
+          }
+          pushLog('Detector Engine: Gemini Vision object localization + quality gate.');
         }
       } else {
+        pushLog('No detection/gate node connected — running extraction/preprocessing only.');
+      }
+
+      if (stageFlags.uploadEnabled) {
+        if (!options.rustfsConn) {
+          throw new Error(
+            '"RustFS Store" node is active in the flow, but no RustFS Endpoint/Access Key/Secret Key are configured.'
+          );
+        }
+        const preflight = await testRustfsConnection(options.rustfsConn);
+        const cleanPref = options.rustfsConn.prefix.replace(/^\/+/, '');
+        if (!preflight.ok) {
+          throw new Error(`RustFS preflight failed: ${preflight.message}`);
+        }
         pushLog(
-          'WARNING: No RustFS endpoint/credentials configured — running in preview staging mode (0 files uploaded to RustFS).'
+          `RustFS connected -> s3://${options.rustfsConn.bucket}/${cleanPref} (${options.rustfsConn.endpoint})`
         );
       }
 
-      for (let iter = 0; iter < Math.min(params.maxIterations, 4); iter++) {
+      for (let iter = 0; iter < maxLoopIterations; iter++) {
         if (passedSamCount >= previewCap) break;
         iterations = iter + 1;
 
@@ -507,72 +639,116 @@ async function startServer() {
         });
         pushLog(`Found ${candidates.length} candidate URLs in loop ${iterations}.`);
 
-        const batchSlice = candidates.slice(0, 12);
-        let geminiBudget = Math.min(previewCap, 16);
+        const batchSlice = candidates.slice(0, 14);
 
         for (const candidate of batchSlice) {
           if (passedSamCount >= previewCap) break;
 
           sendEvent('stage', { stage: 'extract', iteration: iterations });
-          const useGemini = geminiBudget > 0 && !params.colabWorkerUrl;
-          if (useGemini) geminiBudget--;
-
-          sendEvent('stage', { stage: 'preprocess', iteration: iterations });
-          sendEvent('stage', { stage: 'sam_detect', iteration: iterations });
-
-          const evaluated = await evaluateCandidate(candidate, params, seenHashes, useGemini);
-          if (evaluated.buffer) {
-            downloadedCount++;
-            preprocessedCount++;
+          if (stageFlags.preprocessEnabled) {
+            sendEvent('stage', { stage: 'preprocess', iteration: iterations });
+          }
+          if (stageFlags.samEnabled) {
+            sendEvent('stage', { stage: 'sam_detect', iteration: iterations });
           }
 
-          sendEvent('stage', { stage: 'quality_gate', iteration: iterations });
+          const evaluated = await evaluateCandidate(
+            candidate,
+            params,
+            stageFlags,
+            seenSha256,
+            seenDHashes
+          );
+          if (evaluated.width > 0) {
+            downloadedCount++;
+            if (stageFlags.preprocessEnabled) preprocessedCount++;
+          }
+
+          if (stageFlags.qualityGateEnabled) {
+            sendEvent('stage', { stage: 'quality_gate', iteration: iterations });
+          }
 
           const modeTag =
             evaluated.verifierMode === 'colab_sam3_cuda'
-              ? 'colab-cuda'
+              ? 'sam3.1-cuda'
               : evaluated.verifierMode === 'gemini_vision'
-                ? 'gemini'
-                : 'heuristic';
+                ? 'gemini-vision'
+                : 'no-detector';
 
           let rustfsObjectKey: string | null = null;
           if (evaluated.qualityStatus === 'passed') {
             passedSamCount++;
-            sendEvent('stage', { stage: 'rustfs_upload', iteration: iterations });
 
-            if (options.rustfsConn && evaluated.buffer) {
+            if (stageFlags.uploadEnabled && options.rustfsConn && evaluated.buffer) {
+              sendEvent('stage', { stage: 'rustfs_upload', iteration: iterations });
               const imgUpload = await uploadDatasetArtifactToRustfs(
                 options.rustfsConn,
                 `images/${evaluated.filename}`,
                 evaluated.buffer,
                 'image/jpeg'
               );
-              const lblUpload = await uploadDatasetArtifactToRustfs(
-                options.rustfsConn,
-                `labels/${evaluated.filename.replace(/\.jpg$/, '.txt')}`,
-                evaluated.yoloLabel,
-                'text/plain'
-              );
+
+              const format = params.annotationFormat || 'yolo_txt';
+              let lblWarn = '';
+              if (
+                stageFlags.packEnabled &&
+                (format === 'yolo_txt' || format === 'both') &&
+                evaluated.yoloLabel
+              ) {
+                const lblUpload = await uploadDatasetArtifactToRustfs(
+                  options.rustfsConn,
+                  `labels/${evaluated.filename.replace(/\.jpg$/, '.txt')}`,
+                  evaluated.yoloLabel,
+                  'text/plain'
+                );
+                if (!lblUpload.uploaded) {
+                  lblWarn = ` (label upload failed: ${lblUpload.error || 'unknown error'})`;
+                }
+              }
+
+              if (stageFlags.packEnabled && (format === 'coco_json' || format === 'both')) {
+                const imgIdx = cocoImages.length + 1;
+                cocoImages.push({
+                  id: imgIdx,
+                  file_name: evaluated.filename,
+                  width: evaluated.width,
+                  height: evaluated.height,
+                });
+                const [cx, cy, bw, bh] = evaluated.bbox;
+                const bx = Math.max(0, (cx - bw / 2) * evaluated.width);
+                const by = Math.max(0, (cy - bh / 2) * evaluated.height);
+                const bwPx = bw * evaluated.width;
+                const bhPx = bh * evaluated.height;
+                cocoAnnotations.push({
+                  id: imgIdx,
+                  image_id: imgIdx,
+                  category_id: 1,
+                  bbox: [
+                    Math.round(bx * 100) / 100,
+                    Math.round(by * 100) / 100,
+                    Math.round(bwPx * 100) / 100,
+                    Math.round(bhPx * 100) / 100,
+                  ],
+                  area: Math.round(bwPx * bhPx * 100) / 100,
+                  iscrowd: 0,
+                });
+              }
 
               if (imgUpload.uploaded) {
                 rustfsObjectKey = imgUpload.objectKey;
                 uploadedCount++;
-                const lblWarn = lblUpload.uploaded
-                  ? ''
-                  : ` (label upload failed: ${lblUpload.error || 'unknown error'})`;
                 pushLog(
-                  `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | UPLOADED -> s3://${options.rustfsConn.bucket}/${imgUpload.objectKey}${lblWarn}`
+                  `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | UPLOADED -> s3://${options.rustfsConn.bucket}/${imgUpload.objectKey}${lblWarn}`
                 );
               } else {
                 rustfsObjectKey = null;
                 pushLog(
-                  `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | RUSTFS UPLOAD FAILED (${imgUpload.error || 'unknown error'}) -> ${imgUpload.objectKey}`
+                  `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | RUSTFS UPLOAD FAILED (${imgUpload.error || 'unknown error'})`
                 );
               }
             } else {
-              rustfsObjectKey = null;
               pushLog(
-                `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | STAGED LOCALLY (RustFS not connected)`
+                `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | ${evaluated.width}x${evaluated.height}`
               );
             }
           } else {
@@ -599,20 +775,19 @@ async function startServer() {
             previewUrl: evaluated.previewUrl,
           };
 
-          if (options.userId && options.pipelineId && runId) {
-            await repo.insertDatasetItems([
-              {
-                runId,
-                pipelineId: options.pipelineId,
-                userId: options.userId,
-                ...itemPayload,
-              },
-            ]);
-          }
+          await repo.insertDatasetItems([
+            {
+              runId,
+              pipelineId: options.pipelineId,
+              userId: options.userId,
+              ...itemPayload,
+            },
+          ]);
 
           sendEvent('item', {
             id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             ...itemPayload,
+            verifierMode: evaluated.verifierMode,
             createdAt: new Date().toISOString(),
           });
 
@@ -627,7 +802,7 @@ async function startServer() {
           });
         }
 
-        if (passedSamCount < previewCap) {
+        if (passedSamCount < previewCap && stageFlags.loopEnabled) {
           sendEvent('stage', { stage: 'loop_strategy', iteration: iterations });
           pushLog(
             `Loop Strategy: ${passedSamCount}/${previewCap} batch verified. Expanding query strategy for next iteration.`
@@ -635,20 +810,49 @@ async function startServer() {
         }
       }
 
-      if (options.userId && runId) {
-        await repo.updateScrapeRun(options.userId, runId, {
-          status: 'completed',
-          searchedCount,
-          downloadedCount,
-          preprocessedCount,
-          passedSamCount,
-          uploadedCount,
-          rejectedCount,
-          iterations,
-          logsJson: logs,
-          completedAt: new Date().toISOString(),
-        });
+      if (
+        stageFlags.uploadEnabled &&
+        stageFlags.packEnabled &&
+        options.rustfsConn &&
+        cocoImages.length > 0 &&
+        (params.annotationFormat === 'coco_json' || params.annotationFormat === 'both')
+      ) {
+        const cocoPayload = JSON.stringify(
+          {
+            images: cocoImages,
+            annotations: cocoAnnotations,
+            categories: [{ id: 1, name: params.targetClass }],
+          },
+          null,
+          2
+        );
+        const cocoUpload = await uploadDatasetArtifactToRustfs(
+          options.rustfsConn,
+          'annotations/instances.json',
+          cocoPayload,
+          'application/json'
+        );
+        if (cocoUpload.uploaded) {
+          pushLog(
+            `Uploaded COCO annotations -> s3://${options.rustfsConn.bucket}/${cocoUpload.objectKey}`
+          );
+        } else {
+          pushLog(`COCO annotations upload failed: ${cocoUpload.error || 'unknown error'}`);
+        }
       }
+
+      await repo.updateScrapeRun(options.userId, runId, {
+        status: 'completed',
+        searchedCount,
+        downloadedCount,
+        preprocessedCount,
+        passedSamCount,
+        uploadedCount,
+        rejectedCount,
+        iterations,
+        logsJson: logs,
+        completedAt: new Date().toISOString(),
+      });
 
       pushLog(
         `Pipeline finished: ${passedSamCount} verified images, ${uploadedCount} uploaded to RustFS, ${rejectedCount} rejected across ${iterations} loop(s).`
@@ -667,13 +871,11 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Execution interrupted';
       pushLog(`Error: ${msg}`);
-      if (options.userId && runId) {
-        await repo.updateScrapeRun(options.userId, runId, {
-          status: 'failed',
-          logsJson: logs,
-          completedAt: new Date().toISOString(),
-        });
-      }
+      await repo.updateScrapeRun(options.userId, runId, {
+        status: 'failed',
+        logsJson: logs,
+        completedAt: new Date().toISOString(),
+      });
       sendEvent('error', { message: msg });
       res.end();
     }
@@ -683,6 +885,12 @@ async function startServer() {
     const params = req.body?.params as PipelineStrategyParams;
     if (!params?.searchQuery || !params?.targetClass) {
       res.status(400).json({ error: 'Search query and target class are required.' });
+      return;
+    }
+
+    const graphCheck = resolveGraphAndStageFlags(req.body?.nodesJson, req.body?.edgesJson);
+    if (!graphCheck.ok) {
+      res.status(400).json({ error: graphCheck.error });
       return;
     }
 
@@ -703,24 +911,9 @@ async function startServer() {
       params
     );
 
-    await streamPipelineExecution(res, params, {
+    await streamPipelineExecution(res, params, graphCheck.stageFlags, {
       userId: req.user!.id,
       pipelineId: savedPipeline.id,
-      rustfsConn,
-    });
-  });
-
-  // Preview-mode stateless run for unauthenticated workspace exploration (uses .env RustFS credentials if configured)
-  app.post('/api/pipeline/preview-execute', async (req, res) => {
-    const params = req.body?.params as PipelineStrategyParams;
-    if (!params?.searchQuery || !params?.targetClass) {
-      res.status(400).json({ error: 'Search query and target class are required.' });
-      return;
-    }
-    const rustfsConn = await resolveRustfsConnection(null, null, params);
-    await streamPipelineExecution(res, params, {
-      userId: null,
-      pipelineId: null,
       rustfsConn,
     });
   });

@@ -40,7 +40,7 @@ interface FlowCanvasProps {
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onMoveNode: (id: string, x: number, y: number) => void;
-  onAddNode: (kind: NodeKind, x?: number, y?: number) => void;
+  onAddNode: (kind: NodeKind, x?: number, y?: number, connectFromId?: string) => void;
   onRunPipeline: () => void;
   onStopPipeline: () => void;
   onSavePipeline: () => void;
@@ -268,6 +268,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [portMenuNodeId, setPortMenuNodeId] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
@@ -348,6 +349,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       onSelectNode(null);
       onSelectEdge(null);
       setQuickAddOpen(false);
+      setPortMenuNodeId(null);
       setIsPanning(true);
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -627,29 +629,57 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 {node.subtitle}
               </div>
 
-              {/* Subtle + port indicator matching reference nodes */}
+              {/* + port connector to add & link any pipeline module */}
               {(node.kind === 'image_search' ||
                 node.kind === 'extract_fetch' ||
                 node.kind === 'yolo_pack' ||
                 node.kind === 'rustfs_upload') && (
-                <button
-                  type="button"
-                  title="Add connected node"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onAddNode('quality_gate', node.x + 150, node.y + 40);
-                  }}
-                  className={`absolute w-4 h-4 rounded-full bg-white border border-black/10 shadow-xs flex items-center justify-center text-[10px] text-zinc-600 hover:text-zinc-950 cursor-pointer ${
-                    node.kind === 'image_search'
-                      ? '-left-2 top-1/2 -translate-y-1/2'
-                      : node.kind === 'extract_fetch'
-                      ? 'left-1/2 -top-2 -translate-x-1/2'
-                      : 'left-1/2 -bottom-2 -translate-x-1/2'
-                  }`}
-                >
-                  +
-                </button>
+                <>
+                  <button
+                    type="button"
+                    title="Add connected module"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPortMenuNodeId((curr) => (curr === node.id ? null : node.id));
+                    }}
+                    className={`absolute w-4 h-4 rounded-full bg-white border border-black/10 shadow-xs flex items-center justify-center text-[10px] text-zinc-600 hover:text-zinc-950 cursor-pointer ${
+                      node.kind === 'image_search'
+                        ? '-left-2 top-1/2 -translate-y-1/2'
+                        : node.kind === 'extract_fetch'
+                        ? 'left-1/2 -top-2 -translate-x-1/2'
+                        : 'left-1/2 -bottom-2 -translate-x-1/2'
+                    }`}
+                  >
+                    +
+                  </button>
+                  {portMenuNodeId === node.id && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute left-full top-0 ml-2 w-48 bg-white rounded-2xl shadow-[0_12px_32px_rgba(0,0,0,0.14)] border border-black/[0.08] p-1.5 z-40 text-left"
+                    >
+                      {MODULE_CATALOG.map((item) => (
+                        <button
+                          key={item.kind}
+                          type="button"
+                          onClick={() => {
+                            onAddNode(item.kind, node.x + 150, node.y + 40, node.id);
+                            setPortMenuNodeId(null);
+                          }}
+                          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-100 transition-colors cursor-pointer"
+                        >
+                          <span className="w-5 h-5 rounded-md bg-zinc-100 flex items-center justify-center text-zinc-800 shrink-0">
+                            {renderNodeIcon(item.kind, 'w-3 h-3')}
+                          </span>
+                          <span className="text-[11.5px] font-medium text-zinc-900 truncate">
+                            {item.title}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           );

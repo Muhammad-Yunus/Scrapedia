@@ -19,6 +19,7 @@ interface ColabModalProps {
     maxAreaRatio: number;
     strategyMode: string;
     maxIterations: number;
+    annotationFormat?: string;
     rustfsEndpoint: string;
     rustfsBucket: string;
     rustfsPrefix: string;

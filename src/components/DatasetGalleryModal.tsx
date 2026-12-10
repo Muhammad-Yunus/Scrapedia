@@ -104,7 +104,7 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                       <div className="absolute inset-0 -z-10 flex items-center justify-center text-zinc-400">
                         <ImageOff className="w-6 h-6" />
                       </div>
-                      {item.qualityStatus === 'passed' && (
+                      {item.qualityStatus === 'passed' && item.bboxJson?.[2] > 0 && (
                         <div
                           style={{
                             left: `${leftPct}%`,
@@ -140,7 +140,14 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                       </div>
 
                       <div className="text-[11.5px] text-zinc-500 tabular-nums flex items-center gap-1.5">
-                        <span>SAM {item.samScore.toFixed(2)}</span>
+                        <span>
+                          {item.verifierMode === 'gemini_vision'
+                            ? 'Vision'
+                            : item.verifierMode === 'colab_sam3_cuda'
+                              ? 'SAM 3.1'
+                              : 'Score'}{' '}
+                          {item.samScore.toFixed(2)}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>Blur {item.blurScore}</span>
                         <span aria-hidden="true">·</span>
@@ -155,7 +162,7 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                         </div>
                       ) : (
                         <div className="text-[11px] text-zinc-500 font-mono truncate">
-                          {item.rustfsObjectKey || 'staged/local'}
+                          {item.rustfsObjectKey || 'Verified (RustFS upload skipped)'}
                         </div>
                       )}
                     </div>

@@ -18,31 +18,41 @@ import {
 import { renderNodeIcon } from './FlowCanvas';
 
 interface RightDrawerProps {
+  nodes: FlowNode[];
   selectedNode: FlowNode | null;
   selectedEdge: FlowEdge | null;
   onClearSelection: () => void;
   onAddNode: (kind: NodeKind) => void;
   onUpdateNodeConfig: (nodeId: string, configPatch: Partial<NodeConfig>, subtitle?: string) => void;
   onDeleteNode: (nodeId: string) => void;
+  onConnectNodes: (sourceId: string, targetId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
   targetClass: string;
+  authToken: string | null;
+  geminiConfigured: boolean;
   rustfsConnectionStatus?: { connected: boolean; label: string };
   onOpenRustfsModal?: () => void;
+  onOpenColabModal?: () => void;
 }
 
 export const RightDrawer: React.FC<RightDrawerProps> = ({
+  nodes,
   selectedNode,
   selectedEdge,
   onClearSelection,
   onAddNode,
   onUpdateNodeConfig,
   onDeleteNode,
+  onConnectNodes,
   onUpdateEdge,
   onDeleteEdge,
   targetClass,
+  authToken,
+  geminiConfigured,
   rustfsConnectionStatus,
   onOpenRustfsModal,
+  onOpenColabModal,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -57,6 +67,34 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiSuggestion, setAiSuggestion] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [workerTestMsg, setWorkerTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [workerTesting, setWorkerTesting] = useState(false);
+  const [connectTargetId, setConnectTargetId] = useState('');
+
+  const testColabWorker = async (url: string) => {
+    if (!url.trim() || !authToken) return;
+    setWorkerTesting(true);
+    setWorkerTestMsg(null);
+    try {
+      const resp = await fetch('/api/colab/test-worker', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ workerUrl: url }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; message?: string };
+      setWorkerTestMsg({
+        ok: Boolean(data.ok),
+        text: data.message || (data.ok ? 'Worker online.' : 'Worker check failed.'),
+      });
+    } catch {
+      setWorkerTestMsg({ ok: false, text: 'Unable to reach Colab worker endpoint.' });
+    } finally {
+      setWorkerTesting(false);
+    }
+  };
 
   const toggleSection = (key: string) => {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -317,6 +355,29 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 <div className="space-y-3">
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Detector Engine
+                    </label>
+                    <select
+                      value={selectedNode.config.detectorMode || 'colab_sam3_cuda'}
+                      onChange={(e) => {
+                        const mode = e.target.value as NodeConfig['detectorMode'];
+                        setWorkerTestMsg(null);
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { detectorMode: mode },
+                          mode === 'colab_sam3_cuda' ? 'CUDA mask verify' : 'Vision bbox gate'
+                        );
+                      }}
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                    >
+                      <option value="colab_sam3_cuda">SAM 3.1 CUDA Worker (Colab GPU)</option>
+                      <option value="gemini_vision" disabled={!geminiConfigured}>
+                        Gemini Vision Object Gate {!geminiConfigured ? '(API Key Missing)' : ''}
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
                       SAM 3.1 Backbone
                     </label>
                     <select
@@ -335,7 +396,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Min SAM Confidence ({(selectedNode.config.samConfidenceThreshold ?? 0.82).toFixed(2)})
+                      Min Detection Confidence ({(selectedNode.config.samConfidenceThreshold ?? 0.82).toFixed(2)})
                     </label>
                     <input
                       type="range"
@@ -389,25 +450,64 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       />
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Colab CUDA Worker URL (Optional)
-                    </label>
-                    <input
-                      type="url"
-                      placeholder="https://xxxx.ngrok-free.app"
-                      value={selectedNode.config.colabWorkerUrl || ''}
-                      onChange={(e) =>
-                        onUpdateNodeConfig(selectedNode.id, {
-                          colabWorkerUrl: e.target.value,
-                        })
-                      }
-                      className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] border border-black/[0.06]"
-                    />
-                    <p className="text-[11px] text-zinc-500 mt-1">
-                      Leave empty to run preview quality gate here, or paste your Google Colab tunnel URL for CUDA GPU inference.
-                    </p>
-                  </div>
+                  {(selectedNode.config.detectorMode || 'colab_sam3_cuda') === 'colab_sam3_cuda' ? (
+                    <div className="space-y-2">
+                      <label className="block text-[11.5px] font-medium text-zinc-700">
+                        Colab SAM 3.1 CUDA Worker URL
+                      </label>
+                      <input
+                        type="url"
+                        placeholder="https://xxxx.ngrok-free.app"
+                        value={selectedNode.config.colabWorkerUrl || ''}
+                        onChange={(e) => {
+                          setWorkerTestMsg(null);
+                          onUpdateNodeConfig(selectedNode.id, {
+                            colabWorkerUrl: e.target.value,
+                          });
+                        }}
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] border border-black/[0.06]"
+                      />
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          disabled={workerTesting || !selectedNode.config.colabWorkerUrl?.trim()}
+                          onClick={() => testColabWorker(selectedNode.config.colabWorkerUrl || '')}
+                          className="flex-1 py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 cursor-pointer"
+                        >
+                          {workerTesting ? 'Testing...' : 'Test Worker'}
+                        </button>
+                        {onOpenColabModal && (
+                          <button
+                            type="button"
+                            onClick={onOpenColabModal}
+                            className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 cursor-pointer"
+                          >
+                            Get Colab Script
+                          </button>
+                        )}
+                      </div>
+                      {workerTestMsg && (
+                        <div
+                          className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                            workerTestMsg.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-rose-50 border-rose-200 text-rose-800'
+                          }`}
+                        >
+                          {workerTestMsg.text}
+                        </div>
+                      )}
+                      {!selectedNode.config.colabWorkerUrl?.trim() && (
+                        <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-2.5 leading-relaxed">
+                          SAM 3.1 CUDA Worker URL is required for SAM 3.1 detection. Run the exported Colab notebook with <span className="font-mono">serve_colab_worker()</span> or switch Detector Engine to Gemini Vision.
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] bg-white border border-black/[0.06] text-zinc-600 rounded-xl p-2.5 leading-relaxed">
+                      Runs real Gemini Vision object localization (<span className="font-mono">box_2d</span>) and rejects frames where <span className="font-semibold text-zinc-900">{targetClass}</span> is absent or occluded.
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -580,6 +680,41 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Connect node to another node on canvas */}
+              <div className="pt-3 border-t border-black/[0.06] space-y-2">
+                <label className="block text-[11.5px] font-medium text-zinc-700">
+                  Connect Outgoing Edge
+                </label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={connectTargetId}
+                    onChange={(e) => setConnectTargetId(e.target.value)}
+                    className="flex-1 bg-white rounded-xl px-2.5 py-1.5 text-[12px] border border-black/[0.06] min-w-0"
+                  >
+                    <option value="">Select target node...</option>
+                    {nodes
+                      .filter((n) => n.id !== selectedNode.id)
+                      .map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.title} ({n.subtitle})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!connectTargetId}
+                    onClick={() => {
+                      if (!connectTargetId) return;
+                      onConnectNodes(selectedNode.id, connectTargetId);
+                      setConnectTargetId('');
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-40 cursor-pointer shrink-0"
+                  >
+                    Connect
+                  </button>
+                </div>
+              </div>
             </div>
           ) : selectedEdge ? (
             <div className="space-y-4">

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import sharp from 'sharp';
 import { GoogleGenAI, Type } from '@google/genai';
 import { validateExternalImageUrl, validateServiceEndpointUrl } from './ssrf.ts';
 
@@ -23,13 +24,24 @@ export interface PipelineStrategyParams {
   cropMode: string;
   blurThreshold: number;
   samModel: string;
+  detectorMode?: 'colab_sam3_cuda' | 'gemini_vision';
   samConfidenceThreshold: number;
   minAreaRatio: number;
   maxAreaRatio: number;
   strategyMode: string;
   colabWorkerUrl?: string;
+  annotationFormat?: 'yolo_txt' | 'coco_json' | 'both';
   rustfsBucket?: string;
   rustfsPrefix?: string;
+}
+
+export interface PipelineStageFlags {
+  preprocessEnabled: boolean;
+  samEnabled: boolean;
+  qualityGateEnabled: boolean;
+  loopEnabled: boolean;
+  packEnabled: boolean;
+  uploadEnabled: boolean;
 }
 
 export interface EvaluatedCandidate {
@@ -46,7 +58,7 @@ export interface EvaluatedCandidate {
   labelClass: string;
   qualityStatus: 'passed' | 'rejected';
   rejectReason: string | null;
-  verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'heuristic_fallback' | 'none';
+  verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'none';
   buffer: Buffer | null;
   yoloLabel: string;
 }
@@ -89,7 +101,7 @@ export async function searchWikimediaCommons(
   url.searchParams.set('gsroffset', String(offset));
   url.searchParams.set('prop', 'imageinfo');
   url.searchParams.set('iiprop', 'url|size|mime');
-  url.searchParams.set('iiurlwidth', '640');
+  url.searchParams.set('iiurlwidth', '800');
   url.searchParams.set('format', 'json');
 
   try {
@@ -227,78 +239,254 @@ export async function searchImagesBatch(
   return Array.from(deduped.values());
 }
 
-function extractImageDimensions(buf: Buffer): { width: number; height: number } | null {
-  try {
-    // PNG: 89 50 4E 47 ... IHDR at offset 16 (width uint32BE, height uint32BE)
-    if (
-      buf.length >= 24 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47
-    ) {
-      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-    }
-    // WebP: RIFF....WEBP
-    if (
-      buf.length >= 30 &&
-      buf.toString('ascii', 0, 4) === 'RIFF' &&
-      buf.toString('ascii', 8, 12) === 'WEBP'
-    ) {
-      const chunk = buf.toString('ascii', 12, 16);
-      if (chunk === 'VP8X' && buf.length >= 30) {
-        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
-        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
-        return { width: w, height: h };
+/**
+ * Computes a real 64-bit difference hash (dHash) from decoded grayscale pixels.
+ */
+async function computePerceptualDHash(buf: Buffer): Promise<bigint> {
+  const { data } = await sharp(buf)
+    .rotate()
+    .greyscale()
+    .resize(9, 8, { fit: 'fill' })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  let hash = 0n;
+  let bit = 0n;
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      const left = data[y * 9 + x];
+      const right = data[y * 9 + x + 1];
+      if (right > left) {
+        hash |= 1n << bit;
       }
-      if (chunk === 'VP8 ' && buf.length >= 30) {
-        return {
-          width: buf.readUInt16LE(26) & 0x3fff,
-          height: buf.readUInt16LE(28) & 0x3fff,
-        };
-      }
+      bit++;
     }
-    // JPEG: scan SOF0/SOF2 markers
-    if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
-      let i = 2;
-      while (i + 9 < buf.length) {
-        if (buf[i] !== 0xff) {
-          i++;
-          continue;
-        }
-        const marker = buf[i + 1];
-        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-          return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) };
-        }
-        if (marker === 0xd9 || marker === 0xda) break;
-        const segLen = buf.readUInt16BE(i + 2);
-        if (segLen < 2) break;
-        i += 2 + segLen;
-      }
-    }
-  } catch {
-    return null;
   }
-  return null;
+  return hash;
 }
 
-function estimateImageSharpnessFromBuffer(buf: Buffer): number {
-  if (buf.length < 256) return 20;
-  // Compute byte-level local gradient variance across sampled stride as a fast sharpness proxy
-  const step = Math.max(1, Math.floor(buf.length / 4096));
-  let sumDiff = 0;
-  let sumSq = 0;
+function hammingDistance64(a: bigint, b: bigint): number {
+  let x = a ^ b;
   let count = 0;
-  for (let i = step; i < buf.length; i += step) {
-    const diff = Math.abs(buf[i] - buf[i - step]);
-    sumDiff += diff;
-    sumSq += diff * diff;
-    count++;
+  while (x > 0n) {
+    count += Number(x & 1n);
+    x >>= 1n;
   }
-  if (count === 0) return 50;
-  const mean = sumDiff / count;
-  const variance = sumSq / count - mean * mean;
-  return Math.round(Math.min(480, Math.max(40, variance * 0.12)) * 10) / 10;
+  return count;
+}
+
+/**
+ * Computes true 2D discrete Laplacian variance on decoded grayscale pixel luminance
+ * (equivalent to OpenCV cv2.Laplacian(gray, cv2.CV_64F).var()).
+ */
+async function computeLaplacianBlurVariance(buf: Buffer): Promise<number> {
+  const { data, info } = await sharp(buf)
+    .rotate()
+    .greyscale()
+    .resize(480, 480, { fit: 'inside', withoutEnlargement: true })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const w = info.width;
+  const h = info.height;
+  if (w < 3 || h < 3) return 0;
+
+  let sum = 0;
+  let sumSq = 0;
+  let n = 0;
+
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      const lap =
+        data[idx - w] +
+        data[idx - 1] +
+        data[idx + 1] +
+        data[idx + w] -
+        4 * data[idx];
+      sum += lap;
+      sumSq += lap * lap;
+      n++;
+    }
+  }
+
+  if (n === 0) return 0;
+  const mean = sum / n;
+  const variance = Math.max(0, sumSq / n - mean * mean);
+  return Math.round(variance * 10) / 10;
+}
+
+/**
+ * Applies physical pixel resize/crop (letterbox, center_crop, or sam_bbox_crop)
+ * and transforms normalized YOLO bbox [cx, cy, bw, bh] accurately into the output canvas.
+ */
+async function preprocessAndRemapBBox(
+  buf: Buffer,
+  origW: number,
+  origH: number,
+  bbox: [number, number, number, number],
+  targetW: number,
+  targetH: number,
+  cropMode: string
+): Promise<{
+  outputBuffer: Buffer;
+  width: number;
+  height: number;
+  bbox: [number, number, number, number];
+} | null> {
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  const [cx, cy, bw, bh] = bbox;
+
+  if (cropMode === 'sam_bbox_crop') {
+    const padScale = 1.35;
+    const cropW = clamp(Math.round(bw * origW * padScale), 64, origW);
+    const cropH = clamp(Math.round(bh * origH * padScale), 64, origH);
+    const left = clamp(Math.round(cx * origW - cropW / 2), 0, Math.max(0, origW - cropW));
+    const top = clamp(Math.round(cy * origH - cropH / 2), 0, Math.max(0, origH - cropH));
+
+    const cropped = await sharp(buf)
+      .rotate()
+      .extract({ left, top, width: cropW, height: cropH })
+      .resize(targetW, targetH, {
+        fit: 'contain',
+        background: { r: 114, g: 114, b: 114 },
+      })
+      .jpeg({ quality: 92 })
+      .toBuffer();
+
+    // Map bbox from original image -> extract region -> letterboxed targetW x targetH
+    const bx1 = (cx - bw / 2) * origW - left;
+    const by1 = (cy - bh / 2) * origH - top;
+    const bx2 = (cx + bw / 2) * origW - left;
+    const by2 = (cy + bh / 2) * origH - top;
+
+    const scale = Math.min(targetW / cropW, targetH / cropH);
+    const padX = (targetW - cropW * scale) / 2;
+    const padY = (targetH - cropH * scale) / 2;
+
+    const nx1 = clamp((bx1 * scale + padX) / targetW, 0.01, 0.99);
+    const ny1 = clamp((by1 * scale + padY) / targetH, 0.01, 0.99);
+    const nx2 = clamp((bx2 * scale + padX) / targetW, 0.01, 0.99);
+    const ny2 = clamp((by2 * scale + padY) / targetH, 0.01, 0.99);
+
+    return {
+      outputBuffer: cropped,
+      width: targetW,
+      height: targetH,
+      bbox: [
+        (nx1 + nx2) / 2,
+        (ny1 + ny2) / 2,
+        Math.max(0.02, nx2 - nx1),
+        Math.max(0.02, ny2 - ny1),
+      ],
+    };
+  }
+
+  if (cropMode === 'center_crop') {
+    const scale = Math.max(targetW / origW, targetH / origH);
+    const scaledW = origW * scale;
+    const scaledH = origH * scale;
+    const offsetX = (scaledW - targetW) / 2;
+    const offsetY = (scaledH - targetH) / 2;
+
+    const nx1 = clamp(((cx - bw / 2) * scaledW - offsetX) / targetW, 0, 1);
+    const ny1 = clamp(((cy - bh / 2) * scaledH - offsetY) / targetH, 0, 1);
+    const nx2 = clamp(((cx + bw / 2) * scaledW - offsetX) / targetW, 0, 1);
+    const ny2 = clamp(((cy + bh / 2) * scaledH - offsetY) / targetH, 0, 1);
+
+    if (nx2 - nx1 < 0.03 || ny2 - ny1 < 0.03) {
+      return null;
+    }
+
+    const cropped = await sharp(buf)
+      .rotate()
+      .resize(targetW, targetH, { fit: 'cover', position: 'centre' })
+      .jpeg({ quality: 92 })
+      .toBuffer();
+
+    return {
+      outputBuffer: cropped,
+      width: targetW,
+      height: targetH,
+      bbox: [(nx1 + nx2) / 2, (ny1 + ny2) / 2, nx2 - nx1, ny2 - ny1],
+    };
+  }
+
+  // Default: YOLO Letterbox Pad (fit inside targetW x targetH with #727272 padding)
+  const scale = Math.min(targetW / origW, targetH / origH);
+  const newW = origW * scale;
+  const newH = origH * scale;
+  const padX = (targetW - newW) / 2;
+  const padY = (targetH - newH) / 2;
+
+  const letterboxed = await sharp(buf)
+    .rotate()
+    .resize(targetW, targetH, {
+      fit: 'contain',
+      background: { r: 114, g: 114, b: 114 },
+    })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+
+  const outCx = (cx * newW + padX) / targetW;
+  const outCy = (cy * newH + padY) / targetH;
+  const outBw = (bw * newW) / targetW;
+  const outBh = (bh * newH) / targetH;
+
+  return {
+    outputBuffer: letterboxed,
+    width: targetW,
+    height: targetH,
+    bbox: [
+      clamp(outCx, 0.01, 0.99),
+      clamp(outCy, 0.01, 0.99),
+      clamp(outBw, 0.02, 0.98),
+      clamp(outBh, 0.02, 0.98),
+    ],
+  };
+}
+
+export async function testColabWorkerHealth(workerUrl: string): Promise<{
+  ok: boolean;
+  message: string;
+  device?: string;
+  model?: string;
+}> {
+  try {
+    const endpoint = validateServiceEndpointUrl(workerUrl);
+    const base = endpoint.toString().replace(/\/$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch(`${base}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      return { ok: false, message: `Worker responded HTTP ${resp.status}` };
+    }
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      device?: string;
+      model?: string;
+      sam3_loaded?: boolean;
+    };
+    if (!data.ok || data.sam3_loaded === false) {
+      return {
+        ok: false,
+        message: 'Colab worker reachable but SAM 3.1 model is not loaded on GPU.',
+      };
+    }
+    return {
+      ok: true,
+      device: data.device || 'cuda',
+      model: data.model || 'sam3.1',
+      message: `Connected to SAM 3.1 CUDA Worker (${data.device || 'cuda'} · ${data.model || 'sam3.1'}).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Unable to reach Colab worker URL.',
+    };
+  }
 }
 
 async function verifyWithRemoteColabSam31(
@@ -306,18 +494,25 @@ async function verifyWithRemoteColabSam31(
   imageBytes: Buffer,
   mime: string,
   params: PipelineStrategyParams
-): Promise<{
-  ok: boolean;
-  samScore: number;
-  areaRatio: number;
-  bbox: [number, number, number, number];
-  rejectReason: string | null;
-} | null> {
+): Promise<
+  | {
+      reachable: true;
+      ok: boolean;
+      samScore: number;
+      areaRatio: number;
+      bbox: [number, number, number, number];
+      rejectReason: string | null;
+    }
+  | {
+      reachable: false;
+      error: string;
+    }
+> {
   try {
     const endpoint = validateServiceEndpointUrl(workerUrl);
     const target = `${endpoint.toString().replace(/\/$/, '')}/api/sam3/verify`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 18000);
     const resp = await fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -332,7 +527,12 @@ async function verifyWithRemoteColabSam31(
       signal: controller.signal,
     });
     clearTimeout(timer);
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      return {
+        reachable: false,
+        error: `Colab SAM 3.1 worker returned HTTP ${resp.status}`,
+      };
+    }
     const data = (await resp.json()) as {
       passed?: boolean;
       samScore?: number;
@@ -340,15 +540,29 @@ async function verifyWithRemoteColabSam31(
       bbox?: [number, number, number, number];
       rejectReason?: string | null;
     };
+    if (!data.bbox || data.bbox.length !== 4) {
+      return {
+        reachable: true,
+        ok: false,
+        samScore: Number(data.samScore ?? 0),
+        areaRatio: Number(data.areaRatio ?? 0),
+        bbox: [0, 0, 0, 0],
+        rejectReason: data.rejectReason || 'sam3_no_object_detected',
+      };
+    }
     return {
+      reachable: true,
       ok: Boolean(data.passed),
       samScore: Number(data.samScore ?? 0),
       areaRatio: Number(data.areaRatio ?? 0),
-      bbox: data.bbox || [0.5, 0.5, 0.45, 0.45],
+      bbox: data.bbox,
       rejectReason: data.rejectReason || null,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      reachable: false,
+      error: err instanceof Error ? err.message : 'Colab SAM 3.1 worker request failed',
+    };
   }
 }
 
@@ -356,15 +570,24 @@ async function verifyWithGeminiVision(
   imageBytes: Buffer,
   mime: string,
   targetClass: string
-): Promise<{
-  containsObject: boolean;
-  confidence: number;
-  isSharpAndClean: boolean;
-  bbox: [number, number, number, number];
-  reason: string;
-} | null> {
+): Promise<
+  | {
+      ok: true;
+      containsObject: boolean;
+      confidence: number;
+      isSharpAndClean: boolean;
+      bbox: [number, number, number, number];
+      reason: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    }
+> {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey) {
+    return { ok: false, error: 'GEMINI_API_KEY is not configured' };
+  }
   try {
     const ai = new GoogleGenAI({ apiKey });
     const response = await ai.models.generateContent({
@@ -377,9 +600,13 @@ async function verifyWithGeminiVision(
           },
         },
         {
-          text: `Inspect this image for an object detection dataset targeting class "${targetClass}".
-Determine if "${targetClass}" is clearly visible, unwatermarked, and sharp.
-Return normalized YOLO bbox [cx, cy, w, h] between 0 and 1 for the primary "${targetClass}" instance.`,
+          text: `You are an object detection dataset quality gate for target class "${targetClass}".
+Carefully check whether a real "${targetClass}" object is clearly visible in this image (do NOT confuse different animals/objects or accept text-only/watermarked/corrupt images).
+Return:
+- containsObject: true ONLY if "${targetClass}" is actually present and recognizable.
+- isSharpAndClean: true if the subject is crisp, unwatermarked, and usable for object detection training.
+- confidence: detection confidence 0.0 to 1.0.
+- box_2d: tight bounding box [ymin, xmin, ymax, xmax] scaled 0..1000 around the primary "${targetClass}" instance (or [0,0,0,0] if absent).`,
         },
       ],
       config: {
@@ -390,49 +617,70 @@ Return normalized YOLO bbox [cx, cy, w, h] between 0 and 1 for the primary "${ta
             containsObject: { type: Type.BOOLEAN },
             confidence: { type: Type.NUMBER },
             isSharpAndClean: { type: Type.BOOLEAN },
-            cx: { type: Type.NUMBER },
-            cy: { type: Type.NUMBER },
-            bw: { type: Type.NUMBER },
-            bh: { type: Type.NUMBER },
+            ymin: { type: Type.NUMBER },
+            xmin: { type: Type.NUMBER },
+            ymax: { type: Type.NUMBER },
+            xmax: { type: Type.NUMBER },
             reason: { type: Type.STRING },
           },
-          required: ['containsObject', 'confidence', 'isSharpAndClean', 'cx', 'cy', 'bw', 'bh', 'reason'],
+          required: [
+            'containsObject',
+            'confidence',
+            'isSharpAndClean',
+            'ymin',
+            'xmin',
+            'ymax',
+            'xmax',
+            'reason',
+          ],
         },
       },
     });
+
     const parsed = JSON.parse(response.text || '{}') as {
       containsObject?: boolean;
       confidence?: number;
       isSharpAndClean?: boolean;
-      cx?: number;
-      cy?: number;
-      bw?: number;
-      bh?: number;
+      ymin?: number;
+      xmin?: number;
+      ymax?: number;
+      xmax?: number;
       reason?: string;
     };
+
     const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
+    const ymin = clamp(Number(parsed.ymin ?? 0), 0, 1000) / 1000;
+    const xmin = clamp(Number(parsed.xmin ?? 0), 0, 1000) / 1000;
+    const ymax = clamp(Number(parsed.ymax ?? 0), 0, 1000) / 1000;
+    const xmax = clamp(Number(parsed.xmax ?? 0), 0, 1000) / 1000;
+
+    const bw = Math.max(0, xmax - xmin);
+    const bh = Math.max(0, ymax - ymin);
+    const cx = xmin + bw / 2;
+    const cy = ymin + bh / 2;
+
     return {
-      containsObject: Boolean(parsed.containsObject),
-      confidence: clamp(Number(parsed.confidence ?? 0.5), 0, 1),
+      ok: true,
+      containsObject: Boolean(parsed.containsObject) && bw > 0.02 && bh > 0.02,
+      confidence: clamp(Number(parsed.confidence ?? 0), 0, 1),
       isSharpAndClean: Boolean(parsed.isSharpAndClean),
-      bbox: [
-        clamp(Number(parsed.cx ?? 0.5), 0.1, 0.9),
-        clamp(Number(parsed.cy ?? 0.5), 0.1, 0.9),
-        clamp(Number(parsed.bw ?? 0.45), 0.08, 0.92),
-        clamp(Number(parsed.bh ?? 0.45), 0.08, 0.92),
-      ],
-      reason: parsed.reason || 'Evaluated by vision quality gate',
+      bbox: [cx, cy, bw, bh],
+      reason: parsed.reason || 'Evaluated by Gemini Vision quality gate',
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gemini Vision request failed',
+    };
   }
 }
 
 export async function evaluateCandidate(
   candidate: SearchCandidate,
   params: PipelineStrategyParams,
-  seenHashes: Set<string>,
-  useGeminiCheck: boolean
+  stageFlags: PipelineStageFlags,
+  seenSha256: Set<string>,
+  seenDHashes: bigint[]
 ): Promise<EvaluatedCandidate> {
   const safeName = `${params.targetClass.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${crypto
     .createHash('sha1')
@@ -441,12 +689,10 @@ export async function evaluateCandidate(
     .slice(0, 10)}.jpg`;
 
   let downloadedBuffer: Buffer | null = null;
-  let actualMime = candidate.mime || 'image/jpeg';
-
   try {
     const validated = validateExternalImageUrl(candidate.thumbUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
+    const timer = setTimeout(() => controller.abort(), 9000);
     const resp = await fetch(validated.toString(), {
       headers: { 'User-Agent': 'ScrapediaDatasetBuilder/1.0' },
       signal: controller.signal,
@@ -455,9 +701,8 @@ export async function evaluateCandidate(
     if (resp.ok) {
       const ct = resp.headers.get('content-type') || '';
       if (ct.startsWith('image/')) {
-        actualMime = ct.split(';')[0].trim();
         const arrBuf = await resp.arrayBuffer();
-        if (arrBuf.byteLength > 2048 && arrBuf.byteLength <= 8 * 1024 * 1024) {
+        if (arrBuf.byteLength > 2048 && arrBuf.byteLength <= 12 * 1024 * 1024) {
           downloadedBuffer = Buffer.from(arrBuf);
         }
       }
@@ -477,7 +722,7 @@ export async function evaluateCandidate(
       blurScore: 0,
       samScore: 0,
       samMaskAreaRatio: 0,
-      bbox: [0.5, 0.5, 0.4, 0.4],
+      bbox: [0, 0, 0, 0],
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
       rejectReason: 'download_stream_unreachable',
@@ -487,184 +732,316 @@ export async function evaluateCandidate(
     };
   }
 
-  const realDims = extractImageDimensions(downloadedBuffer);
-  const actualWidth = realDims?.width || candidate.width;
-  const actualHeight = realDims?.height || candidate.height;
-
-  if (Math.min(actualWidth, actualHeight) < 256) {
+  // Decode actual image dimensions with Sharp (auto-oriented EXIF)
+  let origW = candidate.width;
+  let origH = candidate.height;
+  try {
+    const meta = await sharp(downloadedBuffer).rotate().metadata();
+    if (!meta.width || !meta.height) {
+      throw new Error('Corrupt or unsupported image binary');
+    }
+    origW = meta.width;
+    origH = meta.height;
+  } catch {
     return {
       sourceUrl: candidate.url,
       sourceDomain: candidate.domain,
       previewUrl: candidate.thumbUrl,
       filename: safeName,
-      width: actualWidth,
-      height: actualHeight,
+      width: 0,
+      height: 0,
       blurScore: 0,
       samScore: 0,
       samMaskAreaRatio: 0,
-      bbox: [0.5, 0.5, 0.4, 0.4],
+      bbox: [0, 0, 0, 0],
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
-      rejectReason: `resolution_too_low (${actualWidth}x${actualHeight})`,
+      rejectReason: 'invalid_image_binary',
       verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
   }
 
+  if (Math.min(origW, origH) < 256) {
+    return {
+      sourceUrl: candidate.url,
+      sourceDomain: candidate.domain,
+      previewUrl: candidate.thumbUrl,
+      filename: safeName,
+      width: origW,
+      height: origH,
+      blurScore: 0,
+      samScore: 0,
+      samMaskAreaRatio: 0,
+      bbox: [0, 0, 0, 0],
+      labelClass: params.targetClass,
+      qualityStatus: 'rejected',
+      rejectReason: `resolution_too_low (${origW}x${origH})`,
+      verifierMode: 'none',
+      buffer: null,
+      yoloLabel: '',
+    };
+  }
+
+  // Exact SHA-256 deduplication
   const contentHash = crypto.createHash('sha256').update(downloadedBuffer).digest('hex');
-  if (seenHashes.has(contentHash)) {
+  if (seenSha256.has(contentHash)) {
     return {
       sourceUrl: candidate.url,
       sourceDomain: candidate.domain,
       previewUrl: candidate.thumbUrl,
       filename: safeName,
-      width: actualWidth,
-      height: actualHeight,
+      width: origW,
+      height: origH,
       blurScore: 0,
       samScore: 0,
       samMaskAreaRatio: 0,
-      bbox: [0.5, 0.5, 0.4, 0.4],
+      bbox: [0, 0, 0, 0],
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
-      rejectReason: 'duplicate_hash',
+      rejectReason: 'duplicate_sha256',
       verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
   }
-  seenHashes.add(contentHash);
+  seenSha256.add(contentHash);
 
-  const blurScore = estimateImageSharpnessFromBuffer(downloadedBuffer);
-  if (blurScore < params.blurThreshold * 0.45) {
+  // Perceptual dHash near-duplicate check
+  let dhash = 0n;
+  try {
+    dhash = await computePerceptualDHash(downloadedBuffer);
+    if (seenDHashes.some((prev) => hammingDistance64(prev, dhash) <= 4)) {
+      return {
+        sourceUrl: candidate.url,
+        sourceDomain: candidate.domain,
+        previewUrl: candidate.thumbUrl,
+        filename: safeName,
+        width: origW,
+        height: origH,
+        blurScore: 0,
+        samScore: 0,
+        samMaskAreaRatio: 0,
+        bbox: [0, 0, 0, 0],
+        labelClass: params.targetClass,
+        qualityStatus: 'rejected',
+        rejectReason: 'near_duplicate_dhash',
+        verifierMode: 'none',
+        buffer: null,
+        yoloLabel: '',
+      };
+    }
+    seenDHashes.push(dhash);
+  } catch {
+    // Continue if dHash fails on edge format
+  }
+
+  // Real 2D Laplacian blur check
+  const blurScore = await computeLaplacianBlurVariance(downloadedBuffer);
+  if (stageFlags.preprocessEnabled && blurScore < params.blurThreshold) {
     return {
       sourceUrl: candidate.url,
       sourceDomain: candidate.domain,
       previewUrl: candidate.thumbUrl,
       filename: safeName,
-      width: actualWidth,
-      height: actualHeight,
+      width: origW,
+      height: origH,
       blurScore,
       samScore: 0,
       samMaskAreaRatio: 0,
-      bbox: [0.5, 0.5, 0.4, 0.4],
+      bbox: [0, 0, 0, 0],
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
-      rejectReason: `blur_below_threshold (${blurScore})`,
+      rejectReason: `laplacian_blur_failed (${blurScore} < ${params.blurThreshold})`,
       verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
   }
 
-  // 1. Try remote Colab CUDA SAM 3.1 Worker if configured
-  if (params.colabWorkerUrl) {
-    const remote = await verifyWithRemoteColabSam31(
-      params.colabWorkerUrl,
-      downloadedBuffer,
-      actualMime,
-      params
-    );
-    if (remote) {
-      const yoloLabel = `0 ${remote.bbox[0].toFixed(6)} ${remote.bbox[1].toFixed(6)} ${remote.bbox[2].toFixed(6)} ${remote.bbox[3].toFixed(6)}\n`;
-      return {
-        sourceUrl: candidate.url,
-        sourceDomain: candidate.domain,
-        previewUrl: candidate.thumbUrl,
-        filename: safeName,
-        width: actualWidth,
-        height: actualHeight,
-        blurScore,
-        samScore: remote.samScore,
-        samMaskAreaRatio: remote.areaRatio,
-        bbox: remote.bbox,
-        labelClass: params.targetClass,
-        qualityStatus: remote.ok ? 'passed' : 'rejected',
-        rejectReason: remote.rejectReason,
-        verifierMode: 'colab_sam3_cuda',
-        buffer: downloadedBuffer,
-        yoloLabel,
-      };
-    }
-  }
+  // Normalized JPEG buffer for detector inference
+  const normalizedJpeg = await sharp(downloadedBuffer)
+    .rotate()
+    .jpeg({ quality: 92 })
+    .toBuffer();
 
-  // 2. Try Gemini Vision quality check when GEMINI_API_KEY is available
-  if (useGeminiCheck) {
-    const gem = await verifyWithGeminiVision(downloadedBuffer, actualMime, params.targetClass);
-    if (gem) {
-      const areaRatio = Math.round(gem.bbox[2] * gem.bbox[3] * 1000) / 1000;
-      const passed =
-        gem.containsObject &&
-        gem.isSharpAndClean &&
-        gem.confidence >= params.samConfidenceThreshold &&
-        areaRatio >= params.minAreaRatio &&
-        areaRatio <= params.maxAreaRatio;
+  const detectorMode = params.detectorMode || 'colab_sam3_cuda';
+  let rawBBox: [number, number, number, number] = [0, 0, 0, 0];
+  let samScore = 0;
+  let areaRatio = 0;
+  let verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'none' = 'none';
+
+  if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
+    if (detectorMode === 'colab_sam3_cuda') {
+      if (!params.colabWorkerUrl) {
+        throw new Error(
+          'SAM 3.1 CUDA Worker URL is not configured. Add your Colab tunnel URL in the "SAM 3.1 Detect" node or switch Detector Engine to Gemini Vision.'
+        );
+      }
+      const remote = await verifyWithRemoteColabSam31(
+        params.colabWorkerUrl,
+        normalizedJpeg,
+        'image/jpeg',
+        params
+      );
+      if (!remote.reachable) {
+        throw new Error(remote.error);
+      }
+      verifierMode = 'colab_sam3_cuda';
+      samScore = remote.samScore;
+      areaRatio = remote.areaRatio;
+      rawBBox = remote.bbox;
+
+      if (!remote.ok) {
+        return {
+          sourceUrl: candidate.url,
+          sourceDomain: candidate.domain,
+          previewUrl: candidate.thumbUrl,
+          filename: safeName,
+          width: origW,
+          height: origH,
+          blurScore,
+          samScore,
+          samMaskAreaRatio: areaRatio,
+          bbox: rawBBox,
+          labelClass: params.targetClass,
+          qualityStatus: 'rejected',
+          rejectReason: remote.rejectReason || 'sam3_quality_gate_rejected',
+          verifierMode,
+          buffer: null,
+          yoloLabel: '',
+        };
+      }
+    } else {
+      // Explicit Gemini Vision object detection mode (no dummy fallback)
+      const gem = await verifyWithGeminiVision(
+        normalizedJpeg,
+        'image/jpeg',
+        params.targetClass
+      );
+      if (!gem.ok) {
+        return {
+          sourceUrl: candidate.url,
+          sourceDomain: candidate.domain,
+          previewUrl: candidate.thumbUrl,
+          filename: safeName,
+          width: origW,
+          height: origH,
+          blurScore,
+          samScore: 0,
+          samMaskAreaRatio: 0,
+          bbox: [0, 0, 0, 0],
+          labelClass: params.targetClass,
+          qualityStatus: 'rejected',
+          rejectReason: `vision_gate_error (${gem.error})`,
+          verifierMode: 'gemini_vision',
+          buffer: null,
+          yoloLabel: '',
+        };
+      }
+
+      verifierMode = 'gemini_vision';
+      samScore = Math.round(gem.confidence * 1000) / 1000;
+      rawBBox = gem.bbox;
+      areaRatio = Math.round(gem.bbox[2] * gem.bbox[3] * 1000) / 1000;
+
       let rejectReason: string | null = null;
       if (!gem.containsObject) rejectReason = 'object_not_detected';
-      else if (!gem.isSharpAndClean) rejectReason = 'quality_gate_failed';
+      else if (!gem.isSharpAndClean) rejectReason = 'vision_subject_unclear_or_watermarked';
       else if (gem.confidence < params.samConfidenceThreshold) {
-        rejectReason = `sam_confidence_low (${gem.confidence.toFixed(2)})`;
+        rejectReason = `confidence_below_gate (${gem.confidence.toFixed(2)} < ${params.samConfidenceThreshold})`;
       } else if (areaRatio < params.minAreaRatio || areaRatio > params.maxAreaRatio) {
         rejectReason = `bbox_scale_out_of_bounds (${areaRatio.toFixed(2)})`;
       }
-      const yoloLabel = `0 ${gem.bbox[0].toFixed(6)} ${gem.bbox[1].toFixed(6)} ${gem.bbox[2].toFixed(6)} ${gem.bbox[3].toFixed(6)}\n`;
+
+      if (rejectReason) {
+        return {
+          sourceUrl: candidate.url,
+          sourceDomain: candidate.domain,
+          previewUrl: candidate.thumbUrl,
+          filename: safeName,
+          width: origW,
+          height: origH,
+          blurScore,
+          samScore,
+          samMaskAreaRatio: areaRatio,
+          bbox: rawBBox,
+          labelClass: params.targetClass,
+          qualityStatus: 'rejected',
+          rejectReason,
+          verifierMode,
+          buffer: null,
+          yoloLabel: '',
+        };
+      }
+    }
+  }
+
+  // Physical resize/crop and bounding box coordinate transformation
+  let finalBuffer: Buffer = normalizedJpeg;
+  let finalW = origW;
+  let finalH = origH;
+  let finalBBox = rawBBox;
+
+  if (stageFlags.preprocessEnabled) {
+    const processed = await preprocessAndRemapBBox(
+      normalizedJpeg,
+      origW,
+      origH,
+      rawBBox,
+      params.resizeWidth || 640,
+      params.resizeHeight || 640,
+      params.cropMode || 'letterbox'
+    );
+    if (!processed) {
       return {
         sourceUrl: candidate.url,
         sourceDomain: candidate.domain,
         previewUrl: candidate.thumbUrl,
         filename: safeName,
-        width: actualWidth,
-        height: actualHeight,
+        width: origW,
+        height: origH,
         blurScore,
-        samScore: Math.round(gem.confidence * 1000) / 1000,
+        samScore,
         samMaskAreaRatio: areaRatio,
-        bbox: gem.bbox,
+        bbox: rawBBox,
         labelClass: params.targetClass,
-        qualityStatus: passed ? 'passed' : 'rejected',
-        rejectReason,
-        verifierMode: 'gemini_vision',
-        buffer: downloadedBuffer,
-        yoloLabel,
+        qualityStatus: 'rejected',
+        rejectReason: 'object_clipped_outside_crop',
+        verifierMode,
+        buffer: null,
+        yoloLabel: '',
       };
     }
+    finalBuffer = processed.outputBuffer;
+    finalW = processed.width;
+    finalH = processed.height;
+    finalBBox = processed.bbox;
   }
 
-  // 3. Structural metadata + sharpness heuristic fallback (when no GPU worker / Gemini key)
-  const keywords = params.targetClass
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((w) => w.length >= 3);
-  const titleLower = candidate.title.toLowerCase();
-  const titleMatches = keywords.filter((kw) => titleLower.includes(kw)).length;
-  const keywordRatio = keywords.length > 0 ? titleMatches / keywords.length : 0.5;
-  const sharpnessBonus = Math.min(0.14, Math.max(-0.08, (blurScore - 180) / 2200));
-  const deterministicScore = Math.min(
-    0.96,
-    Math.max(0.55, 0.72 + keywordRatio * 0.14 + sharpnessBonus)
-  );
-  const bbox: [number, number, number, number] = [0.5, 0.5, 0.54, 0.48];
-  const areaRatio = Math.round(bbox[2] * bbox[3] * 1000) / 1000;
-  const passed =
-    deterministicScore >= params.samConfidenceThreshold &&
-    actualWidth >= 320 &&
-    actualHeight >= 250;
+  const finalAreaRatio = Math.round(finalBBox[2] * finalBBox[3] * 1000) / 1000;
+  const yoloLabel =
+    finalBBox[2] > 0 && finalBBox[3] > 0
+      ? `0 ${finalBBox[0].toFixed(6)} ${finalBBox[1].toFixed(6)} ${finalBBox[2].toFixed(6)} ${finalBBox[3].toFixed(6)}\n`
+      : '';
 
   return {
     sourceUrl: candidate.url,
     sourceDomain: candidate.domain,
     previewUrl: candidate.thumbUrl,
     filename: safeName,
-    width: actualWidth,
-    height: actualHeight,
+    width: finalW,
+    height: finalH,
     blurScore,
-    samScore: Math.round(deterministicScore * 1000) / 1000,
-    samMaskAreaRatio: areaRatio,
-    bbox,
+    samScore,
+    samMaskAreaRatio: finalAreaRatio,
+    bbox: finalBBox,
     labelClass: params.targetClass,
-    qualityStatus: passed ? 'passed' : 'rejected',
-    rejectReason: passed ? null : `heuristic_confidence_low (${deterministicScore.toFixed(2)})`,
-    verifierMode: 'heuristic_fallback',
-    buffer: downloadedBuffer,
-    yoloLabel: `0 ${bbox[0].toFixed(6)} ${bbox[1].toFixed(6)} ${bbox[2].toFixed(6)} ${bbox[3].toFixed(6)}\n`,
+    qualityStatus: 'passed',
+    rejectReason: null,
+    verifierMode,
+    buffer: finalBuffer,
+    yoloLabel,
   };
 }

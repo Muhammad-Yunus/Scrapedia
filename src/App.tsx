@@ -81,6 +81,7 @@ export default function App() {
     endpoint: string | null;
     bucket: string | null;
   } | null>(null);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
 
   // Execution state
   const [isRunning, setIsRunning] = useState(false);
@@ -201,6 +202,15 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    fetch('/api/detector/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { geminiConfigured?: boolean } | null) => {
+        if (d) {
+          setGeminiConfigured(Boolean(d.geminiConfigured));
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const activeRustfs = useMemo(
@@ -236,6 +246,7 @@ export default function App() {
     const samNode = nodes.find((n) => n.kind === 'sam_detect');
     const gateNode = nodes.find((n) => n.kind === 'quality_gate');
     const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
+    const packNode = nodes.find((n) => n.kind === 'yolo_pack');
     const rustfsNode = nodes.find((n) => n.kind === 'rustfs_upload');
 
     const searchQuery = searchNode?.config.searchQuery || 'forklift';
@@ -255,6 +266,7 @@ export default function App() {
       resizeHeight: preprocessNode?.config.resizeHeight || 640,
       cropMode: preprocessNode?.config.cropMode || 'letterbox',
       blurThreshold: preprocessNode?.config.blurThreshold || 110,
+      detectorMode: samNode?.config.detectorMode || 'colab_sam3_cuda',
       samModel: samNode?.config.samModel || 'sam3.1_hiera_large',
       samConfidenceThreshold:
         gateNode?.config.samConfidenceThreshold ??
@@ -263,6 +275,7 @@ export default function App() {
       minAreaRatio: samNode?.config.minAreaRatio ?? 0.08,
       maxAreaRatio: samNode?.config.maxAreaRatio ?? 0.88,
       colabWorkerUrl: samNode?.config.colabWorkerUrl || '',
+      annotationFormat: packNode?.config.annotationFormat || 'yolo_txt',
       rustfsEndpoint: activeRustfs?.endpoint || envRustfsStatus?.endpoint || 'http://localhost:9000',
       rustfsBucket:
         rustfsNode?.config.rustfsBucket?.trim() ||
@@ -290,7 +303,7 @@ export default function App() {
   }, []);
 
   const handleAddNode = useCallback(
-    (kind: NodeKind, x?: number, y?: number) => {
+    (kind: NodeKind, x?: number, y?: number, connectFromId?: string) => {
       const def = MODULE_CATALOG.find((m) => m.kind === kind);
       if (!def) return;
       const newId = `node_${kind}_${Date.now().toString(36).slice(-4)}`;
@@ -306,12 +319,13 @@ export default function App() {
         config: {},
       };
       setNodes((prev) => [...prev, newNode]);
-      if (selectedNodeId) {
+      const sourceId = connectFromId ?? selectedNodeId;
+      if (sourceId) {
         setEdges((prev) => [
           ...prev,
           {
-            id: `edge_${selectedNodeId}_${newId}`,
-            source: selectedNodeId,
+            id: `edge_${sourceId}_${newId}_${Date.now().toString(36).slice(-3)}`,
+            source: sourceId,
             target: newId,
             sourcePort: 'right',
             targetPort: 'left',
@@ -347,6 +361,27 @@ export default function App() {
     setNodes((prev) => prev.filter((n) => n.id !== nodeId));
     setEdges((prev) => prev.filter((e) => e.source !== nodeId && e.target !== nodeId));
     setSelectedNodeId(null);
+  }, []);
+
+  const handleConnectNodes = useCallback((sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setEdges((prev) => {
+      if (prev.some((e) => e.source === sourceId && e.target === targetId)) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          id: `edge_${sourceId}_${targetId}_${Date.now().toString(36).slice(-3)}`,
+          source: sourceId,
+          target: targetId,
+          sourcePort: 'right',
+          targetPort: 'left',
+          color: 'charcoal',
+          label: 'Flow route',
+        },
+      ];
+    });
   }, []);
 
   const handleUpdateEdge = useCallback((edgeId: string, patch: Partial<FlowEdge>) => {
@@ -397,6 +432,12 @@ export default function App() {
 
   const handleRunPipeline = async () => {
     if (isRunning) return;
+    if (!authToken) {
+      setAuthModalOpen(true);
+      notify('Sign in required to run pipeline.');
+      return;
+    }
+
     setIsRunning(true);
     setMetrics(INITIAL_METRICS);
     setLogs([]);
@@ -405,14 +446,13 @@ export default function App() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const endpoint = authToken ? '/api/pipeline/execute' : '/api/pipeline/preview-execute';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
-
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await fetch('/api/pipeline/execute', {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
           pipelineId,
           pipelineName,
@@ -425,15 +465,18 @@ export default function App() {
       });
 
       if (!resp.ok || !resp.body) {
-        setIsRunning(false);
-        setActiveStage(null);
-        notify('Pipeline execution failed to start.');
+        const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+        const msg = errData.error || 'Pipeline execution failed to start.';
+        setLogs([`[ERROR] ${msg}`]);
+        setShowLogsDrawer(true);
+        notify(msg);
         return;
       }
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let hasError = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -461,7 +504,12 @@ export default function App() {
               setLogs((prev) => [...prev.slice(-120), payload.line]);
             } else if (evtName === 'item') {
               setDatasetItems((prev) => [payload as DatasetItem, ...prev].slice(0, 120));
-            } else if (evtName === 'done') {
+            } else if (evtName === 'error') {
+              hasError = true;
+              const errMsg = String(payload.message || 'Pipeline aborted due to configuration error.');
+              setShowLogsDrawer(true);
+              notify(errMsg);
+            } else if (evtName === 'done' && !hasError) {
               setMetrics((prev) => ({
                 ...prev,
                 ...(payload as Partial<RunMetrics>),
@@ -470,7 +518,7 @@ export default function App() {
               notify(
                 uploaded > 0
                   ? `Completed: ${payload.passedSamCount} verified, ${uploaded} uploaded to RustFS.`
-                  : `Completed: ${payload.passedSamCount} verified locally (0 uploaded to RustFS — ${payload.rejectedCount} rejected).`
+                  : `Completed: ${payload.passedSamCount} verified (0 uploaded — ${payload.rejectedCount} rejected).`
               );
             }
           } catch {
@@ -784,6 +832,7 @@ export default function App() {
 
         {/* Right Module Catalog / Inspector Drawer */}
         <RightDrawer
+          nodes={nodes}
           selectedNode={selectedNode}
           selectedEdge={selectedEdge}
           onClearSelection={() => {
@@ -793,11 +842,15 @@ export default function App() {
           onAddNode={(kind) => handleAddNode(kind)}
           onUpdateNodeConfig={handleUpdateNodeConfig}
           onDeleteNode={handleDeleteNode}
+          onConnectNodes={handleConnectNodes}
           onUpdateEdge={handleUpdateEdge}
           onDeleteEdge={handleDeleteEdge}
           targetClass={derivedParams.targetClass}
+          authToken={authToken}
+          geminiConfigured={geminiConfigured}
           rustfsConnectionStatus={rustfsConnectionStatus}
           onOpenRustfsModal={() => setRustfsOpen(true)}
+          onOpenColabModal={() => setColabOpen(true)}
         />
 
         {/* Slide-up Execution Logs & Live Metrics Popover */}

@@ -1,4 +1,12 @@
-import { CrawlMode, FlowEdge, FlowNode, NodeKind, NodePalette } from '../types/scrapedia';
+import {
+  CrawlMode,
+  DetectorMode,
+  FlowEdge,
+  FlowNode,
+  NodeKind,
+  NodePalette,
+  SamModelOption,
+} from '../types/scrapedia';
 
 export interface CatalogModuleDef {
   kind: NodeKind;
@@ -39,7 +47,7 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     section: 'actions',
     title: 'SAM 3.1 Detect',
     description: 'CUDA object segmentation & confidence scoring.',
-    defaultSubtitle: 'CUDA mask verify',
+    defaultSubtitle: 'Local Python GPU',
     palette: 'sage',
   },
   {
@@ -107,8 +115,8 @@ export interface ProjectGeneratorInput {
   resizeHeight: number;
   cropMode: 'letterbox' | 'sam_bbox_crop' | 'center_crop';
   blurThreshold: number;
-  detectorMode: 'colab_sam3_cuda' | 'gemini_vision';
-  samModel: 'sam3.1_hiera_large' | 'sam3.1_hiera_base_plus' | 'sam3.1_hiera_tiny';
+  detectorMode: DetectorMode;
+  samModel: SamModelOption;
   samConfidenceThreshold: number;
   colabWorkerUrl?: string;
   annotationFormat: 'yolo_txt' | 'coco_json' | 'both';
@@ -127,6 +135,13 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
       : input.crawlMode === 'local_folder_colab'
         ? 'Colab folder'
         : `Query ${input.targetClass}`;
+
+  const samSubtitle =
+    input.detectorMode === 'gemini_vision'
+      ? 'Vision bbox gate'
+      : input.detectorMode === 'colab_sam3_cuda'
+        ? 'Remote CUDA URL'
+        : `Local Python (${input.samModel || 'auto'})`;
 
   const nodes: FlowNode[] = [
     {
@@ -177,7 +192,7 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
       id: 'node_sam',
       kind: 'sam_detect',
       title: 'SAM 3.1 Detect',
-      subtitle: input.detectorMode === 'gemini_vision' ? 'Vision bbox gate' : 'CUDA mask verify',
+      subtitle: samSubtitle,
       palette: 'sage',
       x: 245,
       y: 368,
@@ -302,14 +317,14 @@ export const DEFAULT_NODES: FlowNode[] = [
     id: 'node_sam',
     kind: 'sam_detect',
     title: 'SAM 3.1 Detect',
-    subtitle: 'CUDA mask verify',
+    subtitle: 'Local Python (auto)',
     palette: 'sage',
     x: 245,
     y: 368,
     config: {
-      samModel: 'sam3.1_hiera_large',
-      detectorMode: 'colab_sam3_cuda',
-      samConfidenceThreshold: 0.82,
+      samModel: 'auto',
+      detectorMode: 'local_python_worker',
+      samConfidenceThreshold: 0.50,
       minAreaRatio: 0.08,
       maxAreaRatio: 0.88,
       colabWorkerUrl: '',

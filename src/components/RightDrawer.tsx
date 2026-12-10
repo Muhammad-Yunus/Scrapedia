@@ -3,7 +3,9 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Cpu,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -11,11 +13,13 @@ import { MODULE_CATALOG } from '../data/defaultPipeline';
 import { buildProjectRustfsPrefix } from '../data/defaultPipeline';
 import {
   CrawlMode,
+  DetectorMode,
   EdgeColor,
   FlowEdge,
   FlowNode,
   NodeConfig,
   NodeKind,
+  SamModelOption,
 } from '../types/scrapedia';
 import { renderNodeIcon } from './FlowCanvas';
 
@@ -73,6 +77,12 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const [aiLoading, setAiLoading] = useState(false);
   const [workerTestMsg, setWorkerTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [workerTesting, setWorkerTesting] = useState(false);
+  const [hfChecking, setHfChecking] = useState(false);
+  const [hfStatus, setHfStatus] = useState<{
+    ok: boolean;
+    summary: string;
+    repos?: Array<{ repo: string; accessGranted: boolean; note: string }>;
+  } | null>(null);
   const [connectTargetId, setConnectTargetId] = useState('');
 
   const testColabWorker = async (url: string) => {
@@ -97,6 +107,64 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       setWorkerTestMsg({ ok: false, text: 'Unable to reach Colab worker endpoint.' });
     } finally {
       setWorkerTesting(false);
+    }
+  };
+
+  const testLocalPythonWorker = async (samModel?: string, hfToken?: string) => {
+    if (!authToken) return;
+    setWorkerTesting(true);
+    setWorkerTestMsg(null);
+    try {
+      const resp = await fetch('/api/sam/test-local', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          samModel: samModel || 'auto',
+          hfToken: hfToken || undefined,
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; message?: string };
+      setWorkerTestMsg({
+        ok: Boolean(data.ok),
+        text: data.message || (data.ok ? 'Local Python GPU ready.' : 'Local Python check failed.'),
+      });
+    } catch {
+      setWorkerTestMsg({ ok: false, text: 'Failed to probe local Python environment.' });
+    } finally {
+      setWorkerTesting(false);
+    }
+  };
+
+  const checkHfSamStatus = async (hfToken?: string) => {
+    if (!authToken) return;
+    setHfChecking(true);
+    setHfStatus(null);
+    try {
+      const resp = await fetch('/api/sam/hf-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ hfToken: hfToken || undefined }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        summary?: string;
+        repos?: Array<{ repo: string; accessGranted: boolean; note: string }>;
+      };
+      setHfStatus({
+        ok: Boolean(data.ok),
+        summary: data.summary || 'Checked Hugging Face status.',
+        repos: data.repos,
+      });
+    } catch {
+      setHfStatus({ ok: false, summary: 'Unable to reach Hugging Face API.' });
+    } finally {
+      setHfChecking(false);
     }
   };
 
@@ -425,55 +493,176 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 <div className="space-y-3">
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Detector Engine
+                      Execution Engine
                     </label>
                     <select
-                      value={selectedNode.config.detectorMode || 'colab_sam3_cuda'}
+                      value={selectedNode.config.detectorMode || 'local_python_worker'}
                       onChange={(e) => {
-                        const mode = e.target.value as NodeConfig['detectorMode'];
+                        const mode = e.target.value as DetectorMode;
                         setWorkerTestMsg(null);
-                        onUpdateNodeConfig(
-                          selectedNode.id,
-                          { detectorMode: mode },
-                          mode === 'colab_sam3_cuda' ? 'CUDA mask verify' : 'Vision bbox gate'
-                        );
+                        const sub =
+                          mode === 'local_python_worker'
+                            ? `Local Python (${selectedNode.config.samModel || 'auto'})`
+                            : mode === 'colab_sam3_cuda'
+                              ? 'Remote CUDA URL'
+                              : 'Vision bbox gate';
+                        onUpdateNodeConfig(selectedNode.id, { detectorMode: mode }, sub);
                       }}
-                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] border border-black/[0.06]"
                     >
-                      <option value="colab_sam3_cuda">SAM 3.1 CUDA Worker (Colab GPU)</option>
+                      <option value="local_python_worker">
+                        Local Python GPU Worker (Direct · No URL)
+                      </option>
+                      <option value="colab_sam3_cuda">
+                        Remote Colab Worker URL (ngrok / HTTP)
+                      </option>
                       <option value="gemini_vision" disabled={!geminiConfigured}>
                         Gemini Vision Object Gate {!geminiConfigured ? '(API Key Missing)' : ''}
                       </option>
                     </select>
                   </div>
+
+                  {(selectedNode.config.detectorMode || 'local_python_worker') !== 'gemini_vision' && (
+                    <>
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                          SAM_MODEL (Instance Segmentation Mask Model)
+                        </label>
+                        <select
+                          value={selectedNode.config.samModel || 'auto'}
+                          onChange={(e) => {
+                            const m = e.target.value as SamModelOption;
+                            setWorkerTestMsg(null);
+                            onUpdateNodeConfig(
+                              selectedNode.id,
+                              { samModel: m },
+                              (selectedNode.config.detectorMode || 'local_python_worker') ===
+                                'local_python_worker'
+                                ? `Local Python (${m})`
+                                : undefined
+                            );
+                          }}
+                          className="w-full bg-white rounded-xl px-2.5 py-2 text-[12px] font-mono border border-black/[0.06]"
+                        >
+                          <option value="auto">
+                            auto (sam2.1_l.pt on VRAM ≥ 4GB / MPS; ~2–4 GB VRAM)
+                          </option>
+                          <option value="sam3.1_multiplex.pt">
+                            sam3.1_multiplex.pt (SAM 3.1 Ultralytics · Multiplex)
+                          </option>
+                          <option value="sam3.pt">
+                            sam3.pt (SAM 3 Promptable Concept Segmentation)
+                          </option>
+                          <option value="sam2.1_l.pt">
+                            sam2.1_l.pt (SAM 2.1 Large · No HF Token)
+                          </option>
+                          <option value="sam2.1_b.pt">
+                            sam2.1_b.pt (SAM 2.1 Base+ · Fast)
+                          </option>
+                          <option value="sam2.1_t.pt">
+                            sam2.1_t.pt (SAM 2.1 Tiny · Low VRAM)
+                          </option>
+                        </select>
+                        <p className="mt-1.5 text-[10.5px] text-zinc-500 leading-relaxed">
+                          SAM 3 (FP16 ~4 GB VRAM, muat di Colab T4 15GB &amp; GPU ≥ 6GB) menjalankan Promptable Concept Segmentation langsung dari prompt kelas. SAM 2.1 Large (~2–4 GB VRAM) berjalan tanpa token HF.
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                          HF_TOKEN (Optional · Required for Gated SAM 3)
+                        </label>
+                        <div className="space-y-1.5">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            placeholder="hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)"
+                            value={selectedNode.config.hfToken || ''}
+                            onChange={(e) => {
+                              setHfStatus(null);
+                              onUpdateNodeConfig(selectedNode.id, { hfToken: e.target.value });
+                            }}
+                            className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                          />
+                          <button
+                            type="button"
+                            disabled={hfChecking}
+                            onClick={() => checkHfSamStatus(selectedNode.config.hfToken)}
+                            className="w-full py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#15803D]" />
+                            {hfChecking ? 'Checking Hugging Face...' : 'Check SAM 3 / 3.1 Status'}
+                          </button>
+                        </div>
+                        <p className="mt-1.5 text-[10.5px] text-zinc-500 leading-relaxed">
+                          Meta membatasi repo SAM 3 / SAM 3.1 sebagai <strong>gated model</strong>. Ajukan &amp; pantau persetujuan di{' '}
+                          <a
+                            href="https://huggingface.co/facebook/sam3"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline text-zinc-800 hover:text-black"
+                          >
+                            facebook/sam3
+                          </a>
+                          ,{' '}
+                          <a
+                            href="https://huggingface.co/facebook/sam3.1"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline text-zinc-800 hover:text-black"
+                          >
+                            facebook/sam3.1
+                          </a>
+                          , atau{' '}
+                          <a
+                            href="https://huggingface.co/settings/gated-repos"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline text-zinc-800 hover:text-black"
+                          >
+                            Gated Repos Status
+                          </a>
+                          , lalu buat token Read di{' '}
+                          <a
+                            href="https://huggingface.co/settings/tokens"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline text-zinc-800 hover:text-black"
+                          >
+                            HF Tokens
+                          </a>
+                          .
+                        </p>
+                        {hfStatus && (
+                          <div
+                            className={`mt-2 text-[11px] px-2.5 py-2 rounded-lg border space-y-1 ${
+                              hfStatus.ok
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                                : 'bg-rose-50 border-rose-200 text-rose-800'
+                            }`}
+                          >
+                            <div className="font-medium">{hfStatus.summary}</div>
+                            {hfStatus.repos?.map((r) => (
+                              <div key={r.repo} className="text-[10.5px] font-mono opacity-90">
+                                {r.repo}: {r.note}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      SAM 3.1 Backbone
-                    </label>
-                    <select
-                      value={selectedNode.config.samModel || 'sam3.1_hiera_large'}
-                      onChange={(e) =>
-                        onUpdateNodeConfig(selectedNode.id, {
-                          samModel: e.target.value as NodeConfig['samModel'],
-                        })
-                      }
-                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
-                    >
-                      <option value="sam3.1_hiera_large">SAM 3.1 Hiera Large (CUDA FP16)</option>
-                      <option value="sam3.1_hiera_base_plus">SAM 3.1 Hiera Base+</option>
-                      <option value="sam3.1_hiera_tiny">SAM 3.1 Hiera Tiny (Fast)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Min Detection Confidence ({(selectedNode.config.samConfidenceThreshold ?? 0.82).toFixed(2)})
+                      Min Detection Confidence ({(selectedNode.config.samConfidenceThreshold ?? 0.50).toFixed(2)})
                     </label>
                     <input
                       type="range"
-                      min={0.5}
+                      min={0.25}
                       max={0.98}
                       step={0.02}
-                      value={selectedNode.config.samConfidenceThreshold ?? 0.82}
+                      value={selectedNode.config.samConfidenceThreshold ?? 0.50}
                       onChange={(e) =>
                         onUpdateNodeConfig(selectedNode.id, {
                           samConfidenceThreshold: Number(e.target.value),
@@ -520,10 +709,55 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       />
                     </div>
                   </div>
-                  {(selectedNode.config.detectorMode || 'colab_sam3_cuda') === 'colab_sam3_cuda' ? (
+
+                  {(selectedNode.config.detectorMode || 'local_python_worker') ===
+                  'local_python_worker' ? (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          disabled={workerTesting}
+                          onClick={() =>
+                            testLocalPythonWorker(
+                              selectedNode.config.samModel || 'auto',
+                              selectedNode.config.hfToken
+                            )
+                          }
+                          className="flex-1 py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Cpu className="w-3.5 h-3.5" />
+                          {workerTesting ? 'Probing GPU...' : 'Test Local Python GPU'}
+                        </button>
+                        {onOpenColabModal && (
+                          <button
+                            type="button"
+                            onClick={onOpenColabModal}
+                            className="py-1.5 px-2.5 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 cursor-pointer"
+                          >
+                            Colab Script
+                          </button>
+                        )}
+                      </div>
+                      {workerTestMsg && (
+                        <div
+                          className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                            workerTestMsg.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-rose-50 border-rose-200 text-rose-800'
+                          }`}
+                        >
+                          {workerTestMsg.text}
+                        </div>
+                      )}
+                      <div className="text-[11px] bg-white border border-black/[0.06] text-zinc-600 rounded-xl p-2.5 leading-relaxed">
+                        Direct local Python mode calls <span className="font-mono">python/sam_worker.py</span> directly on CUDA/MPS inside this host (ideal when running the full Scrapedia app on Google Colab — no Worker URL needed).
+                      </div>
+                    </div>
+                  ) : (selectedNode.config.detectorMode || 'local_python_worker') ===
+                    'colab_sam3_cuda' ? (
                     <div className="space-y-2">
                       <label className="block text-[11.5px] font-medium text-zinc-700">
-                        Colab SAM 3.1 CUDA Worker URL
+                        Remote Colab Worker URL
                       </label>
                       <input
                         type="url"
@@ -569,7 +803,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       )}
                       {!selectedNode.config.colabWorkerUrl?.trim() && (
                         <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-2.5 leading-relaxed">
-                          SAM 3.1 CUDA Worker URL is required for SAM 3.1 detection. Run the exported Colab notebook with <span className="font-mono">serve_colab_worker()</span> or switch Detector Engine to Gemini Vision.
+                          Remote Colab Worker URL is required in split-host mode. Run <span className="font-mono">serve_colab_worker()</span> or switch Execution Engine to <strong>Local Python GPU Worker (Direct)</strong>.
                         </div>
                       )}
                     </div>

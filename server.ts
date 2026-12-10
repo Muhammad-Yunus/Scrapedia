@@ -30,7 +30,30 @@ import {
   searchImagesBatch,
   testColabWorkerHealth,
 } from './src/server/scraper.ts';
+import {
+  checkHuggingFaceSamStatus,
+  checkLocalPythonEnvironment,
+} from './src/server/localPythonWorker.ts';
 import { validateServiceEndpointUrl } from './src/server/ssrf.ts';
+
+function sanitizeNodesForStorage(nodesRaw: unknown) {
+  if (!Array.isArray(nodesRaw)) return [];
+  return nodesRaw.map((node) => {
+    if (!node || typeof node !== 'object') return node;
+    const n = node as { config?: Record<string, unknown> };
+    if (!n.config || typeof n.config !== 'object' || !('hfToken' in n.config)) {
+      return node;
+    }
+    const { hfToken: _omit, ...cleanConfig } = n.config;
+    return { ...node, config: cleanConfig };
+  });
+}
+
+function sanitizeStrategyForStorage(strategyRaw: unknown) {
+  if (!strategyRaw || typeof strategyRaw !== 'object') return {};
+  const { hfToken: _omit, ...clean } = strategyRaw as Record<string, unknown>;
+  return clean;
+}
 
 const PORT = 3000;
 
@@ -196,9 +219,9 @@ async function startServer() {
         targetCount,
         activeVersion,
         versionsJson,
-        nodesJson: req.body?.nodesJson || [],
+        nodesJson: sanitizeNodesForStorage(req.body?.nodesJson),
         edgesJson: req.body?.edgesJson || [],
-        strategyConfigJson: req.body?.strategyConfigJson || {},
+        strategyConfigJson: sanitizeStrategyForStorage(req.body?.strategyConfigJson),
         rustfsConfigId: req.body?.rustfsConfigId ? Number(req.body.rustfsConfigId) : null,
       });
       res.json({ pipeline: saved });
@@ -476,10 +499,26 @@ async function startServer() {
     return null;
   }
 
-  app.get('/api/detector/status', (_req, res) => {
+  app.get('/api/detector/status', async (_req, res) => {
+    const localPython = await checkLocalPythonEnvironment('auto');
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      hfTokenEnvConfigured: Boolean((process.env.HF_TOKEN || '').trim()),
+      localPython,
     });
+  });
+
+  app.post('/api/sam/test-local', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const samModel = typeof req.body?.samModel === 'string' ? req.body.samModel : 'auto';
+    const hfToken = typeof req.body?.hfToken === 'string' ? req.body.hfToken : undefined;
+    const result = await checkLocalPythonEnvironment(samModel, hfToken);
+    res.json(result);
+  });
+
+  app.post('/api/sam/hf-status', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const hfToken = typeof req.body?.hfToken === 'string' ? req.body.hfToken : undefined;
+    const result = await checkHuggingFaceSamStatus(hfToken);
+    res.json(result);
   });
 
   app.post('/api/colab/test-worker', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -603,7 +642,7 @@ async function startServer() {
     const maxLoopIterations = stageFlags.loopEnabled
       ? Math.min(params.maxIterations || 4, 4)
       : 1;
-    const detectorMode = params.detectorMode || 'colab_sam3_cuda';
+    const detectorMode = params.detectorMode || 'local_python_worker';
 
     const run = await repo.createScrapeRun(options.userId, {
       pipelineId: options.pipelineId,
@@ -611,7 +650,11 @@ async function startServer() {
       searchQuery: params.searchQuery,
       targetCount: params.targetCount,
       cudaDevice:
-        detectorMode === 'colab_sam3_cuda' ? 'colab-remote-cuda' : 'gemini-vision-api',
+        detectorMode === 'local_python_worker'
+          ? `local-python:${params.samModel || 'auto'}`
+          : detectorMode === 'colab_sam3_cuda'
+            ? 'colab-remote-cuda'
+            : 'gemini-vision-api',
     });
     const runId = run.id;
 
@@ -651,10 +694,21 @@ async function startServer() {
 
       // Strict Pre-Flight Checks (Zero Dummy Fallbacks)
       if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
-        if (detectorMode === 'colab_sam3_cuda') {
+        if (detectorMode === 'local_python_worker') {
+          const localHealth = await checkLocalPythonEnvironment(
+            params.samModel || 'auto',
+            params.hfToken
+          );
+          if (!localHealth.ok) {
+            throw new Error(
+              `${localHealth.message} Run the full Scrapedia app inside Google Colab GPU, or switch Detector Engine to Remote Colab Worker URL / Gemini Vision.`
+            );
+          }
+          pushLog(localHealth.message);
+        } else if (detectorMode === 'colab_sam3_cuda') {
           if (!params.colabWorkerUrl?.trim()) {
             throw new Error(
-              'SAM 3.1 CUDA Worker URL is not configured in the "SAM 3.1 Detect" node. Paste your Google Colab worker URL or switch Detector Engine to Gemini Vision.'
+              'Remote Colab Worker URL is not configured in the "SAM 3.1 Detect" node. Paste your Colab tunnel URL or switch Detector Engine to Local Python GPU Worker / Gemini Vision.'
             );
           }
           const workerHealth = await testColabWorkerHealth(params.colabWorkerUrl);
@@ -768,11 +822,13 @@ async function startServer() {
           }
 
           const modeTag =
-            evaluated.verifierMode === 'colab_sam3_cuda'
-              ? 'sam3.1-cuda'
-              : evaluated.verifierMode === 'gemini_vision'
-                ? 'gemini-vision'
-                : 'no-detector';
+            evaluated.verifierMode === 'local_python_worker'
+              ? `local-python:${params.samModel || 'auto'}`
+              : evaluated.verifierMode === 'colab_sam3_cuda'
+                ? 'remote-cuda'
+                : evaluated.verifierMode === 'gemini_vision'
+                  ? 'gemini-vision'
+                  : 'no-detector';
 
           let rustfsObjectKey: string | null = null;
           if (evaluated.qualityStatus === 'passed') {
@@ -1007,9 +1063,9 @@ async function startServer() {
       targetClass: params.targetClass,
       targetCount: params.targetCount,
       activeVersion: datasetVersion,
-      nodesJson: req.body?.nodesJson || [],
+      nodesJson: sanitizeNodesForStorage(req.body?.nodesJson),
       edgesJson: req.body?.edgesJson || [],
-      strategyConfigJson: params,
+      strategyConfigJson: sanitizeStrategyForStorage(req.body?.strategyConfigJson ?? params),
       rustfsConfigId: req.body?.rustfsConfigId ? Number(req.body.rustfsConfigId) : null,
     });
 

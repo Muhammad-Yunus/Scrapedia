@@ -23,17 +23,17 @@ export interface ColabExportParams {
 }
 
 export function generateColabPythonScript(params: ColabExportParams): string {
+  const modelLiteral = JSON.stringify(params.samModel || 'auto');
   return `#!/usr/bin/env python3
 """
-Scrapedia — Production Google Colab CUDA Pipeline & SAM 3.1 Worker
+Scrapedia — Production Google Colab CUDA Pipeline & SAM 3.1 / 2.1 Worker
 Pipeline: ${params.pipelineName}
 Target Class: ${params.targetClass} | Target Dataset Count: ${params.targetCount}
-Stack: OpenCV + Meta SAM 3.1 (CUDA FP16) + Quality Gate + RustFS S3 Upload
+Stack: OpenCV + Ultralytics SAM 3.1 / SAM 3 / SAM 2.1 (CUDA FP16) + Quality Gate + RustFS S3 Upload
 """
 
 # Run in Google Colab cell 1:
-# !pip install -q torch torchvision opencv-python-headless boto3 requests pillow fastapi uvicorn pydantic pyngrok
-# !pip install -q git+https://github.com/facebookresearch/sam3.git
+# !pip install -q -U ultralytics torch torchvision opencv-python-headless boto3 requests pillow huggingface_hub fastapi uvicorn pydantic pyngrok
 
 import os
 import sys
@@ -46,6 +46,7 @@ import cv2
 import numpy as np
 import torch
 import boto3
+from PIL import Image
 from botocore.client import Config
 
 # ==========================================
@@ -63,11 +64,12 @@ CONFIG = {
     "resize": (${params.resizeWidth}, ${params.resizeHeight}),
     "crop_mode": ${JSON.stringify(params.cropMode)},
     "blur_threshold": ${params.blurThreshold},
-    "sam_model": ${JSON.stringify(params.samModel)},
+    "sam_model": ${modelLiteral},
     "sam_confidence_threshold": ${params.samConfidenceThreshold},
     "min_area_ratio": ${params.minAreaRatio},
     "max_area_ratio": ${params.maxAreaRatio},
     "annotation_format": ${JSON.stringify(params.annotationFormat || 'yolo_txt')},
+    "hf_token": os.environ.get("HF_TOKEN", ""),
     "rustfs_endpoint": os.environ.get("RUSTFS_ENDPOINT", ${JSON.stringify(params.rustfsEndpoint || 'http://localhost:9000')}),
     "rustfs_bucket": os.environ.get("RUSTFS_BUCKET", ${JSON.stringify(params.rustfsBucket || 'scrapedia-datasets')}),
     "rustfs_prefix": ${JSON.stringify(params.rustfsPrefix || 'datasets/')},
@@ -75,26 +77,66 @@ CONFIG = {
     "rustfs_secret_key": os.environ.get("RUSTFS_SECRET_KEY", "YOUR_RUSTFS_SECRET_KEY"),
 }
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"[Scrapedia] Active Compute Device: {DEVICE} ({torch.cuda.get_device_name(0) if DEVICE == 'cuda' else 'CPU'})")
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
+VRAM_GB = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2) if DEVICE == "cuda" else 0.0
+print(f"[Scrapedia] Active Compute Device: {DEVICE} ({torch.cuda.get_device_name(0) if DEVICE == 'cuda' else DEVICE}, {VRAM_GB} GB VRAM)")
+
+def resolve_sam_model_name(raw_name: str) -> str:
+    legacy = {
+        "sam3.1_hiera_large": "sam3.1_multiplex.pt",
+        "sam3.1_hiera_base_plus": "sam3.pt",
+        "sam3.1_hiera_tiny": "sam2.1_l.pt",
+    }
+    name = legacy.get(raw_name, raw_name or "auto")
+    if name == "auto":
+        if (DEVICE == "cuda" and VRAM_GB >= 4.0) or DEVICE == "mps":
+            return "sam2.1_l.pt"
+        return "sam2.1_t.pt"
+    return name
+
+ACTIVE_SAM_MODEL = resolve_sam_model_name(CONFIG["sam_model"])
+print(f"[Scrapedia] Resolved SAM_MODEL: {ACTIVE_SAM_MODEL}")
+
+if CONFIG["hf_token"]:
+    os.environ["HF_TOKEN"] = CONFIG["hf_token"]
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = CONFIG["hf_token"]
+    try:
+        from huggingface_hub import login
+        login(token=CONFIG["hf_token"], add_to_git_credential=False)
+        print("[HF] Authenticated with HF_TOKEN for gated SAM 3 / 3.1 weights.")
+    except Exception as exc:
+        print(f"[HF] Warning: huggingface_hub login failed: {exc}")
 
 # ==========================================
-# 2. Initialize SAM 3.1 Model on CUDA (Strict — No Dummy Fallback)
+# 2. Initialize Ultralytics SAM 3.1 / SAM 3 / SAM 2.1 on CUDA
 # ==========================================
-def load_sam3_predictor():
-    """
-    Loads Meta SAM 3.1 model on CUDA with FP16 autocast.
-    Raises RuntimeError if SAM 3.1 is not installed so fake detections are never produced.
-    """
+def load_sam_runtime():
+    is_sam3 = "sam3" in ACTIVE_SAM_MODEL
+    if is_sam3:
+        from ultralytics.models.sam import SAM3SemanticPredictor
+        overrides = {
+            "conf": min(float(CONFIG["sam_confidence_threshold"]), 0.25),
+            "task": "segment",
+            "mode": "predict",
+            "model": ACTIVE_SAM_MODEL,
+            "half": (DEVICE == "cuda"),
+            "save": False,
+            "verbose": False,
+        }
+        predictor = SAM3SemanticPredictor(overrides=overrides)
+        print(f"[SAM 3] Loaded {ACTIVE_SAM_MODEL} via SAM3SemanticPredictor on {DEVICE}")
+        return {"kind": "sam3", "predictor": predictor}
+
+    from ultralytics import SAM
     try:
-        from sam3.build_sam import build_sam3_predictor
-        predictor = build_sam3_predictor(model_name=CONFIG["sam_model"], device=DEVICE)
-        print(f"[SAM 3.1] Loaded {CONFIG['sam_model']} on {DEVICE}")
-        return predictor
-    except ImportError as exc:
-        raise RuntimeError(
-            "Meta SAM 3.1 is not installed. Run: !pip install -q git+https://github.com/facebookresearch/sam3.git"
-        ) from exc
+        from ultralytics import YOLOE
+        detector = YOLOE("yoloe-11s-seg.pt")
+    except Exception:
+        from ultralytics import YOLOWorld
+        detector = YOLOWorld("yolov8s-worldv2.pt")
+    sam2 = SAM(ACTIVE_SAM_MODEL)
+    print(f"[SAM 2.1] Loaded {ACTIVE_SAM_MODEL} + open-vocab box detector on {DEVICE} (no HF token needed)")
+    return {"kind": "sam2", "detector": detector, "sam": sam2}
 
 # ==========================================
 # 3. OpenCV Preprocessing, Blur Gate & BBox Remapping
@@ -160,10 +202,10 @@ def opencv_decode_and_blur_check(img_bytes: bytes):
     return img, blur_var, None
 
 # ==========================================
-# 4. SAM 3.1 CUDA Detection & Quality Gate
+# 4. SAM 3.1 / 2.1 CUDA Detection & Quality Gate
 # ==========================================
-def verify_with_sam31_cuda(
-    predictor,
+def verify_with_sam_cuda(
+    runtime: dict,
     img_bgr: np.ndarray,
     target_class: str,
     conf_thresh: float = CONFIG["sam_confidence_threshold"],
@@ -172,52 +214,86 @@ def verify_with_sam31_cuda(
 ):
     h, w = img_bgr.shape[:2]
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-    with torch.inference_mode(), torch.autocast(device_type=DEVICE, dtype=torch.float16, enabled=(DEVICE == "cuda")):
-        predictor.set_image(img_rgb)
-        masks, scores, boxes = predictor.predict(text_prompt=target_class)
+    best_score = 0.0
+    area_ratio = 0.0
+    bbox = None
 
-    if len(scores) == 0:
+    with torch.inference_mode():
+        if runtime["kind"] == "sam3":
+            predictor = runtime["predictor"]
+            predictor.set_image(img_rgb)
+            results = predictor(text=[target_class])
+            if results and len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
+                boxes = results[0].boxes
+                masks = results[0].masks
+                confs = boxes.conf.detach().cpu().numpy()
+                xyxyn = boxes.xyxyn.detach().cpu().numpy()
+                best_idx = int(np.argmax(confs))
+                best_score = float(confs[best_idx])
+                x1, y1, x2, y2 = [float(v) for v in xyxyn[best_idx]]
+                bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+                bbox = [x1 + bw / 2.0, y1 + bh / 2.0, bw, bh]
+                if masks is not None and masks.data is not None and len(masks.data) > best_idx:
+                    m = masks.data[best_idx].detach().cpu().numpy()
+                    area_ratio = float((m > 0.5).sum()) / float(m.size or (h * w))
+                else:
+                    area_ratio = bw * bh
+        else:
+            det = runtime["detector"]
+            sam2 = runtime["sam"]
+            if hasattr(det, "set_classes"):
+                try:
+                    det.set_classes([target_class], det.get_text_pe([target_class]))
+                except TypeError:
+                    det.set_classes([target_class])
+            det_res = det.predict(img_rgb, conf=min(conf_thresh, 0.20), device=DEVICE, verbose=False)
+            if det_res and len(det_res) > 0 and det_res[0].boxes is not None and len(det_res[0].boxes) > 0:
+                dboxes = det_res[0].boxes
+                confs = dboxes.conf.detach().cpu().numpy()
+                xyxy = dboxes.xyxy.detach().cpu().numpy()
+                xyxyn = dboxes.xyxyn.detach().cpu().numpy()
+                best_idx = int(np.argmax(confs))
+                best_score = float(confs[best_idx])
+                sam_res = sam2.predict(img_rgb, bboxes=[xyxy[best_idx].tolist()], device=DEVICE, verbose=False)
+                x1, y1, x2, y2 = [float(v) for v in xyxyn[best_idx]]
+                bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+                bbox = [x1 + bw / 2.0, y1 + bh / 2.0, bw, bh]
+                if sam_res and len(sam_res) > 0 and sam_res[0].masks is not None and len(sam_res[0].masks.data) > 0:
+                    m = sam_res[0].masks.data[0].detach().cpu().numpy()
+                    area_ratio = float((m > 0.5).sum()) / float(m.size or (h * w))
+                else:
+                    area_ratio = bw * bh
+
+    if bbox is None:
         return False, 0.0, 0.0, None, "sam3_no_object_detected"
-
-    best_idx = int(np.argmax(scores))
-    best_score = float(scores[best_idx])
-    best_mask = masks[best_idx]
-    area_ratio = float(best_mask.sum()) / float(h * w)
-    x1, y1, x2, y2 = [float(v) for v in boxes[best_idx]]
-
     if best_score < conf_thresh:
         return False, best_score, area_ratio, None, f"low_sam_confidence ({best_score:.2f})"
     if not (min_area <= area_ratio <= max_area):
         return False, best_score, area_ratio, None, f"invalid_object_scale ({area_ratio:.2f})"
-
-    cx = ((x1 + x2) / 2.0) / w
-    cy = ((y1 + y2) / 2.0) / h
-    bw = (x2 - x1) / w
-    bh = (y2 - y1) / h
-    return True, best_score, area_ratio, [cx, cy, bw, bh], None
+    return True, best_score, area_ratio, bbox, None
 
 # ==========================================
-# 5. Live FastAPI SAM 3.1 Worker Mode (Connect Scrapedia UI -> Colab GPU)
+# 5. Optional Live FastAPI Worker Mode (Remote Tunnel)
 # ==========================================
 def serve_colab_worker(port: int = 8000):
     import uvicorn
     from fastapi import FastAPI
     from pydantic import BaseModel
 
-    predictor = load_sam3_predictor()
+    runtime = load_sam_runtime()
     app = FastAPI(title="Scrapedia SAM 3.1 CUDA Worker")
 
     class VerifyReq(BaseModel):
         imageBase64: str
         mimeType: str = "image/jpeg"
         targetClass: str
-        confidenceThreshold: float = 0.82
+        confidenceThreshold: float = 0.50
         minAreaRatio: float = 0.08
         maxAreaRatio: float = 0.88
 
     @app.get("/health")
     def health():
-        return {"ok": True, "sam3_loaded": True, "device": DEVICE, "model": CONFIG["sam_model"]}
+        return {"ok": True, "sam3_loaded": True, "device": DEVICE, "model": ACTIVE_SAM_MODEL}
 
     @app.post("/api/sam3/verify")
     def verify_endpoint(req: VerifyReq):
@@ -226,8 +302,8 @@ def serve_colab_worker(port: int = 8000):
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
             return {"passed": False, "samScore": 0.0, "areaRatio": 0.0, "bbox": [0, 0, 0, 0], "rejectReason": "invalid_image"}
-        ok, score, area, bbox, reason = verify_with_sam31_cuda(
-            predictor, img, req.targetClass, req.confidenceThreshold, req.minAreaRatio, req.maxAreaRatio
+        ok, score, area, bbox, reason = verify_with_sam_cuda(
+            runtime, img, req.targetClass, req.confidenceThreshold, req.minAreaRatio, req.maxAreaRatio
         )
         return {
             "passed": ok,
@@ -237,13 +313,12 @@ def serve_colab_worker(port: int = 8000):
             "rejectReason": reason,
         }
 
-    # Optional ngrok tunnel when NGROK_AUTHTOKEN is set in Colab Secrets
     ngrok_token = os.environ.get("NGROK_AUTHTOKEN")
     if ngrok_token:
         from pyngrok import ngrok
         ngrok.set_auth_token(ngrok_token)
         public_url = ngrok.connect(port).public_url
-        print(f"\\n[Scrapedia Worker URL] Paste into 'SAM 3.1 Detect -> Colab CUDA Worker URL':\\n{public_url}\\n")
+        print(f"\\n[Scrapedia Worker URL] Paste into 'SAM 3.1 Detect -> Remote Colab Worker URL':\\n{public_url}\\n")
 
     uvicorn.run(app, host="0.0.0.0", port=port)
 
@@ -281,7 +356,7 @@ def run_scrapedia_loop():
         config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
         region_name="us-east-1",
     )
-    predictor = load_sam3_predictor()
+    runtime = load_sam_runtime()
     seen_hashes = set()
     verified_count = 0
     coco_images = []
@@ -340,7 +415,7 @@ def run_scrapedia_loop():
                 seen_hashes.add(dhash)
                 img_url = src_val
 
-                ok, sam_score, area_ratio, bbox, reject_reason = verify_with_sam31_cuda(predictor, img, CONFIG["target_class"])
+                ok, sam_score, area_ratio, bbox, reject_reason = verify_with_sam_cuda(runtime, img, CONFIG["target_class"])
                 if not ok or bbox is None:
                     continue
 
@@ -394,7 +469,7 @@ def run_scrapedia_loop():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--serve", action="store_true", help="Run live SAM 3.1 CUDA FastAPI worker for Scrapedia UI")
+    parser.add_argument("--serve", action="store_true", help="Run live SAM 3.1 CUDA FastAPI worker for split-host UI")
     parser.add_argument("--port", type=int, default=8000)
     args, _ = parser.parse_known_args()
     if args.serve:
@@ -425,9 +500,9 @@ export function generateColabNotebookJson(params: ColabExportParams): string {
         source: [
           `# Scrapedia — ${params.pipelineName}\n`,
           `Production Object Detection Pipeline for **${params.targetClass}** (Target: **${params.targetCount}** images)\n`,
-          `- OpenCV Resize (${params.resizeWidth}x${params.resizeHeight}) + Laplacian Blur Gate\n`,
-          `- Meta SAM 3.1 CUDA Segmentation & Confidence Verification (strict — no dummy fallback)\n`,
-          `- RustFS S3-Compatible Dataset Upload\n`,
+          `- **SAM_MODEL**: \`${params.samModel || 'auto'}\` (FP16 on CUDA T4/L4/A100)\n`,
+          `- **Direct App Mode (Colab)**: If running the full Scrapedia web server inside Colab, select **Local Python GPU Worker (Direct)** in the SAM 3.1 Detect node — Node.js automatically spawns \`python/sam_worker.py\` on CUDA with no ngrok URL needed.\n`,
+          `- **Standalone Notebook Mode**: Run the cells below directly in Colab without the web UI.\n`,
         ],
       },
       {
@@ -436,8 +511,21 @@ export function generateColabNotebookJson(params: ColabExportParams): string {
         metadata: {},
         outputs: [],
         source: [
-          '!pip install -q torch torchvision opencv-python-headless boto3 requests pillow fastapi uvicorn pydantic pyngrok\n',
-          '!pip install -q git+https://github.com/facebookresearch/sam3.git\n',
+          '!pip install -q -U ultralytics torch torchvision opencv-python-headless boto3 requests pillow huggingface_hub fastapi uvicorn pydantic pyngrok\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          '# Optional: set HF_TOKEN if using gated SAM 3 / SAM 3.1 weights (not required for auto / sam2.1_l.pt)\n',
+          'import os\n',
+          '# os.environ["HF_TOKEN"] = "hf_..."\n',
+          '# os.environ["RUSTFS_ENDPOINT"] = "' + (params.rustfsEndpoint || 'http://localhost:9000') + '"\n',
+          '# os.environ["RUSTFS_ACCESS_KEY"] = "YOUR_ACCESS_KEY"\n',
+          '# os.environ["RUSTFS_SECRET_KEY"] = "YOUR_SECRET_KEY"\n',
         ],
       },
       {
@@ -451,8 +539,8 @@ export function generateColabNotebookJson(params: ColabExportParams): string {
         cell_type: 'markdown',
         metadata: {},
         source: [
-          '### Optional: Expose Live SAM 3.1 CUDA Worker to Scrapedia UI\n',
-          'Set `NGROK_AUTHTOKEN` in Colab Secrets and run `serve_colab_worker(8000)` to get a public URL for the **SAM 3.1 Detect** node.\n',
+          '### Optional: Expose Live SAM 3.1 CUDA Worker for Remote Scrapedia Web UI\n',
+          'Only needed if the web UI is hosted outside Colab. Set `NGROK_AUTHTOKEN` in Colab Secrets and run `serve_colab_worker(8000)`.\n',
         ],
       },
       {
@@ -461,7 +549,7 @@ export function generateColabNotebookJson(params: ColabExportParams): string {
         metadata: {},
         outputs: [],
         source: [
-          '# Uncomment to run live SAM 3.1 CUDA Worker for Scrapedia UI:\n',
+          '# Uncomment to run live SAM 3.1 CUDA Worker for remote web UI:\n',
           '# serve_colab_worker(8000)\n',
         ],
       },

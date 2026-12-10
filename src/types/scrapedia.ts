@@ -19,6 +19,19 @@ export type CrawlMode =
   | 'seed_urls'
   | 'local_folder_colab';
 
+export type SamModelOption =
+  | 'auto'
+  | 'sam3.1_multiplex.pt'
+  | 'sam3.pt'
+  | 'sam2.1_l.pt'
+  | 'sam2.1_b.pt'
+  | 'sam2.1_t.pt'
+  | 'sam3.1_hiera_large'
+  | 'sam3.1_hiera_base_plus'
+  | 'sam3.1_hiera_tiny';
+
+export type DetectorMode = 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision';
+
 export interface NodeConfig {
   crawlMode?: CrawlMode;
   searchQuery?: string;
@@ -33,8 +46,9 @@ export interface NodeConfig {
   resizeHeight?: number;
   cropMode?: 'letterbox' | 'sam_bbox_crop' | 'center_crop';
   blurThreshold?: number;
-  samModel?: 'sam3.1_hiera_large' | 'sam3.1_hiera_base_plus' | 'sam3.1_hiera_tiny';
-  detectorMode?: 'colab_sam3_cuda' | 'gemini_vision';
+  samModel?: SamModelOption;
+  detectorMode?: DetectorMode;
+  hfToken?: string;
   samConfidenceThreshold?: number;
   minAreaRatio?: number;
   maxAreaRatio?: number;
@@ -82,7 +96,7 @@ export interface DatasetItem {
   labelClass: string;
   qualityStatus: 'passed' | 'rejected';
   rejectReason: string | null;
-  verifierMode?: 'colab_sam3_cuda' | 'gemini_vision' | 'none';
+  verifierMode?: DetectorMode | 'none';
   rustfsObjectKey: string | null;
   previewUrl: string;
   createdAt: string;

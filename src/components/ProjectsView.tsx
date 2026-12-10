@@ -7,6 +7,7 @@ import {
   Layers,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   Workflow,
   X,
@@ -17,11 +18,17 @@ import {
   PIPELINE_PRESETS,
   PipelinePreset,
 } from '../data/defaultPipeline';
-import { CrawlMode, PipelineSummary } from '../types/scrapedia';
+import {
+  CrawlMode,
+  DetectorMode,
+  PipelineSummary,
+  SamModelOption,
+} from '../types/scrapedia';
 
 interface ProjectsViewProps {
   projects: PipelineSummary[];
   activeProjectId?: number;
+  authToken?: string | null;
   geminiConfigured: boolean;
   defaultRustfsBucket: string;
   onOpenProjectStudio: (project: PipelineSummary) => void;
@@ -42,6 +49,7 @@ interface ProjectsViewProps {
 export const ProjectsView: React.FC<ProjectsViewProps> = ({
   projects,
   activeProjectId,
+  authToken,
   geminiConfigured,
   defaultRustfsBucket,
   onOpenProjectStudio,
@@ -77,13 +85,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     'letterbox'
   );
   const [blurThreshold, setBlurThreshold] = useState(110);
-  const [detectorMode, setDetectorMode] = useState<'colab_sam3_cuda' | 'gemini_vision'>(
-    'colab_sam3_cuda'
-  );
-  const [samModel, setSamModel] = useState<
-    'sam3.1_hiera_large' | 'sam3.1_hiera_base_plus' | 'sam3.1_hiera_tiny'
-  >('sam3.1_hiera_large');
-  const [samConfidenceThreshold, setSamConfidenceThreshold] = useState(0.82);
+  const [detectorMode, setDetectorMode] = useState<DetectorMode>('local_python_worker');
+  const [samModel, setSamModel] = useState<SamModelOption>('auto');
+  const [hfToken, setHfToken] = useState('');
+  const [hfChecking, setHfChecking] = useState(false);
+  const [hfStatusText, setHfStatusText] = useState<string | null>(null);
+  const [samConfidenceThreshold, setSamConfidenceThreshold] = useState(0.50);
   const [colabWorkerUrl, setColabWorkerUrl] = useState('');
   const [annotationFormat, setAnnotationFormat] = useState<'yolo_txt' | 'coco_json' | 'both'>(
     'yolo_txt'
@@ -150,12 +157,18 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         version: cleanVersion,
       });
 
+      const nodesWithRuntimeToken = hfToken.trim()
+        ? nodes.map((n) =>
+            n.kind === 'sam_detect' ? { ...n, config: { ...n.config, hfToken: hfToken.trim() } } : n
+          )
+        : nodes;
+
       await onCreateProject({
         name: name.trim(),
         targetClass: targetClass.trim(),
         targetCount,
         activeVersion: cleanVersion,
-        nodesJson: nodes,
+        nodesJson: nodesWithRuntimeToken,
         edgesJson: edges,
         strategyConfigJson: {
           crawlMode,
@@ -741,17 +754,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Detector Engine
+                      Execution Engine
                     </label>
                     <select
                       value={detectorMode}
-                      onChange={(e) => setDetectorMode(e.target.value as typeof detectorMode)}
+                      onChange={(e) => setDetectorMode(e.target.value as DetectorMode)}
                       className="w-full bg-[#F4F5F5] rounded-xl px-2.5 py-2 text-[12.5px] border border-black/[0.06]"
                     >
-                      <option value="colab_sam3_cuda">SAM 3.1 CUDA Worker (Colab)</option>
+                      <option value="local_python_worker">
+                        Local Python GPU Worker (Direct · No URL)
+                      </option>
+                      <option value="colab_sam3_cuda">Remote Colab Worker URL (ngrok / HTTP)</option>
                       <option value="gemini_vision" disabled={!geminiConfigured}>
                         Gemini Vision Object Gate {!geminiConfigured ? '(No Key)' : ''}
                       </option>
@@ -759,21 +775,134 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      SAM 3.1 Backbone
+                      SAM_MODEL (Instance Segmentation Mask Model)
                     </label>
                     <select
                       value={samModel}
-                      onChange={(e) => setSamModel(e.target.value as typeof samModel)}
-                      className="w-full bg-[#F4F5F5] rounded-xl px-2.5 py-2 text-[12.5px] border border-black/[0.06]"
+                      onChange={(e) => setSamModel(e.target.value as SamModelOption)}
+                      className="w-full bg-[#F4F5F5] rounded-xl px-2.5 py-2 text-[12px] font-mono border border-black/[0.06]"
                     >
-                      <option value="sam3.1_hiera_large">Hiera Large (CUDA FP16)</option>
-                      <option value="sam3.1_hiera_base_plus">Hiera Base+</option>
-                      <option value="sam3.1_hiera_tiny">Hiera Tiny (Fast)</option>
+                      <option value="auto">
+                        auto (sam2.1_l.pt on VRAM ≥ 4GB / MPS; ~2–4 GB VRAM)
+                      </option>
+                      <option value="sam3.1_multiplex.pt">
+                        sam3.1_multiplex.pt (SAM 3.1 Ultralytics · Multiplex)
+                      </option>
+                      <option value="sam3.pt">
+                        sam3.pt (SAM 3 Promptable Concept Segmentation)
+                      </option>
+                      <option value="sam2.1_l.pt">
+                        sam2.1_l.pt (SAM 2.1 Large · No HF Token)
+                      </option>
+                      <option value="sam2.1_b.pt">sam2.1_b.pt (SAM 2.1 Base+)</option>
+                      <option value="sam2.1_t.pt">sam2.1_t.pt (SAM 2.1 Tiny)</option>
                     </select>
                   </div>
+                </div>
+
+                {detectorMode !== 'gemini_vision' && (
+                  <div className="bg-[#F8F9FA] rounded-xl p-3 border border-black/[0.05] space-y-2">
+                    <p className="text-[11px] text-zinc-600 leading-relaxed">
+                      SAM 3 (FP16 ~4 GB VRAM, muat di Colab T4 15GB &amp; GPU ≥ 6GB) menjalankan Promptable Concept Segmentation langsung dari prompt kelas. SAM 2.1 Large (~2–4 GB VRAM) berjalan tanpa token HF.
+                    </p>
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        HF_TOKEN (Optional · Required for Gated SAM 3)
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={hfToken}
+                          onChange={(e) => {
+                            setHfStatusText(null);
+                            setHfToken(e.target.value);
+                          }}
+                          placeholder="hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)"
+                          className="flex-1 bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                        />
+                        <button
+                          type="button"
+                          disabled={hfChecking || !authToken}
+                          onClick={async () => {
+                            if (!authToken) return;
+                            setHfChecking(true);
+                            setHfStatusText(null);
+                            try {
+                              const r = await fetch('/api/sam/hf-status', {
+                                method: 'POST',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  Authorization: `Bearer ${authToken}`,
+                                },
+                                body: JSON.stringify({ hfToken: hfToken || undefined }),
+                              });
+                              const d = (await r.json()) as { summary?: string };
+                              setHfStatusText(d.summary || 'Checked Hugging Face status.');
+                            } catch {
+                              setHfStatusText('Failed to check Hugging Face SAM 3 / 3.1 status.');
+                            } finally {
+                              setHfChecking(false);
+                            }
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-white border border-black/[0.08] hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#15803D]" />
+                          {hfChecking ? 'Checking...' : 'Check SAM 3 / 3.1 Status'}
+                        </button>
+                      </div>
+                      <p className="mt-1.5 text-[11px] text-zinc-500 leading-relaxed">
+                        Meta membatasi repo SAM 3 / SAM 3.1 sebagai <strong>gated model</strong>. Ajukan &amp; pantau persetujuan di{' '}
+                        <a
+                          href="https://huggingface.co/facebook/sam3"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-zinc-800"
+                        >
+                          facebook/sam3
+                        </a>
+                        ,{' '}
+                        <a
+                          href="https://huggingface.co/facebook/sam3.1"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-zinc-800"
+                        >
+                          facebook/sam3.1
+                        </a>
+                        , atau{' '}
+                        <a
+                          href="https://huggingface.co/settings/gated-repos"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-zinc-800"
+                        >
+                          Gated Repos Status
+                        </a>
+                        , lalu buat token Read di{' '}
+                        <a
+                          href="https://huggingface.co/settings/tokens"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-zinc-800"
+                        >
+                          HF Tokens
+                        </a>
+                        .
+                      </p>
+                      {hfStatusText && (
+                        <div className="mt-1.5 text-[11px] font-medium text-zinc-800 bg-white border border-black/[0.06] rounded-lg px-2.5 py-1.5">
+                          {hfStatusText}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {detectorMode === 'colab_sam3_cuda' && (
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Colab Worker URL (optional)
+                      Remote Colab Worker URL
                     </label>
                     <input
                       type="url"
@@ -783,7 +912,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       className="w-full bg-[#F4F5F5] rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
                     />
                   </div>
-                </div>
+                )}
               </div>
 
               {/* Section 4: Export & Structured RustFS Path */}

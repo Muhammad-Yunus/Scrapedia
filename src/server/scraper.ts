@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { GoogleGenAI, Type } from '@google/genai';
 import { validateExternalImageUrl, validateServiceEndpointUrl } from './ssrf.ts';
+import { sharedLocalPythonWorker } from './localPythonWorker.ts';
 
 export interface SearchCandidate {
   url: string;
@@ -27,7 +28,8 @@ export interface PipelineStrategyParams {
   cropMode: string;
   blurThreshold: number;
   samModel: string;
-  detectorMode?: 'colab_sam3_cuda' | 'gemini_vision';
+  detectorMode?: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision';
+  hfToken?: string;
   samConfidenceThreshold: number;
   minAreaRatio: number;
   maxAreaRatio: number;
@@ -61,7 +63,7 @@ export interface EvaluatedCandidate {
   labelClass: string;
   qualityStatus: 'passed' | 'rejected';
   rejectReason: string | null;
-  verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'none';
+  verifierMode: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none';
   buffer: Buffer | null;
   yoloLabel: string;
 }
@@ -982,17 +984,55 @@ export async function evaluateCandidate(
     .jpeg({ quality: 92 })
     .toBuffer();
 
-  const detectorMode = params.detectorMode || 'colab_sam3_cuda';
+  const detectorMode = params.detectorMode || 'local_python_worker';
   let rawBBox: [number, number, number, number] = [0, 0, 0, 0];
   let samScore = 0;
   let areaRatio = 0;
-  let verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'none' = 'none';
+  let verifierMode: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none' = 'none';
 
   if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
-    if (detectorMode === 'colab_sam3_cuda') {
+    if (detectorMode === 'local_python_worker') {
+      const localRes = await sharedLocalPythonWorker.verify({
+        imageBytes: normalizedJpeg,
+        targetClass: params.targetClass,
+        samModel: params.samModel || 'auto',
+        confidenceThreshold: params.samConfidenceThreshold,
+        minAreaRatio: params.minAreaRatio,
+        maxAreaRatio: params.maxAreaRatio,
+        hfToken: params.hfToken,
+      });
+      if (!localRes.ok) {
+        throw new Error(localRes.error || 'Local Python GPU worker inference failed.');
+      }
+      verifierMode = 'local_python_worker';
+      samScore = localRes.samScore;
+      areaRatio = localRes.areaRatio;
+      rawBBox = localRes.bbox;
+
+      if (!localRes.passed) {
+        return {
+          sourceUrl: candidate.url,
+          sourceDomain: candidate.domain,
+          previewUrl: candidate.thumbUrl,
+          filename: safeName,
+          width: origW,
+          height: origH,
+          blurScore,
+          samScore,
+          samMaskAreaRatio: areaRatio,
+          bbox: rawBBox,
+          labelClass: params.targetClass,
+          qualityStatus: 'rejected',
+          rejectReason: localRes.rejectReason || 'sam3_quality_gate_rejected',
+          verifierMode,
+          buffer: null,
+          yoloLabel: '',
+        };
+      }
+    } else if (detectorMode === 'colab_sam3_cuda') {
       if (!params.colabWorkerUrl) {
         throw new Error(
-          'SAM 3.1 CUDA Worker URL is not configured. Add your Colab tunnel URL in the "SAM 3.1 Detect" node or switch Detector Engine to Gemini Vision.'
+          'SAM 3.1 CUDA Worker URL is not configured. Add your Colab tunnel URL in the "SAM 3.1 Detect" node or switch Detector Engine to Local Python GPU Worker / Gemini Vision.'
         );
       }
       const remote = await verifyWithRemoteColabSam31(

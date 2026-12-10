@@ -311,12 +311,13 @@ export default function App() {
       resizeHeight: preprocessNode?.config.resizeHeight || 640,
       cropMode: preprocessNode?.config.cropMode || 'letterbox',
       blurThreshold: preprocessNode?.config.blurThreshold || 110,
-      detectorMode: samNode?.config.detectorMode || 'colab_sam3_cuda',
-      samModel: samNode?.config.samModel || 'sam3.1_hiera_large',
+      detectorMode: samNode?.config.detectorMode || 'local_python_worker',
+      samModel: samNode?.config.samModel || 'auto',
+      hfToken: samNode?.config.hfToken || '',
       samConfidenceThreshold:
         gateNode?.config.samConfidenceThreshold ??
         samNode?.config.samConfidenceThreshold ??
-        0.82,
+        0.50,
       minAreaRatio: samNode?.config.minAreaRatio ?? 0.08,
       maxAreaRatio: samNode?.config.maxAreaRatio ?? 0.88,
       colabWorkerUrl: samNode?.config.colabWorkerUrl || '',
@@ -348,7 +349,16 @@ export default function App() {
       setActiveVersion(ver);
       setProjectVersions(proj.versionsJson?.length ? proj.versionsJson : [ver]);
       if (Array.isArray(proj.nodesJson) && proj.nodesJson.length > 0) {
-        setNodes(proj.nodesJson);
+        setNodes(
+          proj.nodesJson.map((n) => {
+            const def = MODULE_CATALOG.find((m) => m.kind === n.kind);
+            return {
+              ...n,
+              palette: n.palette || def?.palette || 'neutral',
+              config: n.config || {},
+            };
+          })
+        );
       } else {
         setNodes(DEFAULT_NODES);
       }
@@ -523,7 +533,16 @@ export default function App() {
         palette: def.palette,
         x: x ?? 280 + offsetIdx * 42,
         y: y ?? 160 + offsetIdx * 34,
-        config: {},
+        config:
+          kind === 'sam_detect'
+            ? {
+                detectorMode: 'local_python_worker',
+                samModel: 'auto',
+                samConfidenceThreshold: 0.50,
+                minAreaRatio: 0.08,
+                maxAreaRatio: 0.88,
+              }
+            : {},
       };
       setNodes((prev) => [...prev, newNode]);
       const sourceId = connectFromId ?? selectedNodeId;
@@ -1028,6 +1047,7 @@ export default function App() {
           <ProjectsView
             projects={savedPipelines}
             activeProjectId={pipelineId}
+            authToken={authToken}
             geminiConfigured={geminiConfigured}
             defaultRustfsBucket={envRustfsStatus?.bucket || activeRustfs?.bucket || 'scrapedia-datasets'}
             onOpenProjectStudio={openProjectInStudio}

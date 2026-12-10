@@ -577,7 +577,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
         {/* Squircle Node Cards */}
         {nodes.map((node) => {
-          const style = PALETTE_STYLES[node.palette];
+          const style = PALETTE_STYLES[node.palette] || PALETTE_STYLES.neutral;
           const isSelected = selectedNodeId === node.id;
           const isActiveStage = isRunning && stageMatchesNode(activeStage, node.kind);
 

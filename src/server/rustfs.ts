@@ -1,4 +1,9 @@
-import { HeadBucketCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectsCommand,
+  HeadBucketCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { validateServiceEndpointUrl } from './ssrf.ts';
 
 export interface RustfsConnection {
@@ -71,5 +76,44 @@ export async function uploadDatasetArtifactToRustfs(
     return { uploaded: true, objectKey };
   } catch (err: unknown) {
     return { uploaded: false, objectKey, error: formatS3Error(err) };
+  }
+}
+
+export async function deleteObjectsFromRustfs(
+  conn: RustfsConnection,
+  objectKeys: string[]
+): Promise<{ deletedCount: number; error?: string }> {
+  const expanded = new Set<string>();
+  for (const key of objectKeys) {
+    const clean = key.trim();
+    if (!clean) continue;
+    expanded.add(clean);
+    // Also clean matching YOLO label file if image key follows .../images/foo.jpg
+    if (clean.includes('/images/')) {
+      expanded.add(clean.replace('/images/', '/labels/').replace(/\.(jpg|jpeg|png|webp)$/i, '.txt'));
+    }
+  }
+  const keys = Array.from(expanded);
+  if (keys.length === 0) return { deletedCount: 0 };
+
+  try {
+    const client = createRustfsClient(conn);
+    let deletedCount = 0;
+    for (let i = 0; i < keys.length; i += 500) {
+      const batch = keys.slice(i, i + 500);
+      await client.send(
+        new DeleteObjectsCommand({
+          Bucket: conn.bucket,
+          Delete: {
+            Objects: batch.map((Key) => ({ Key })),
+            Quiet: true,
+          },
+        })
+      );
+      deletedCount += batch.length;
+    }
+    return { deletedCount };
+  } catch (err: unknown) {
+    return { deletedCount: 0, error: formatS3Error(err) };
   }
 }

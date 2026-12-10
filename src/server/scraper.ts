@@ -14,8 +14,11 @@ export interface SearchCandidate {
 }
 
 export interface PipelineStrategyParams {
+  crawlMode?: 'multi_source_web' | 'wikimedia_only' | 'openverse_only' | 'seed_urls' | 'local_folder_colab';
   searchQuery: string;
   targetClass: string;
+  seedUrlsText?: string;
+  localFolderPath?: string;
   targetCount: number;
   batchSize: number;
   maxIterations: number;
@@ -216,18 +219,131 @@ export async function searchOpenverseImages(
   }
 }
 
+export async function extractCandidatesFromSeedUrls(
+  seedUrlsText: string
+): Promise<SearchCandidate[]> {
+  const tokens = seedUrlsText
+    .split(/[\n,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 60);
+
+  const out: SearchCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of tokens) {
+    try {
+      const parsed = validateExternalImageUrl(raw);
+      const urlStr = parsed.toString();
+      const lower = parsed.pathname.toLowerCase();
+
+      if (/\.(jpe?g|png|webp)$/i.test(lower)) {
+        if (!seen.has(urlStr)) {
+          seen.add(urlStr);
+          out.push({
+            url: urlStr,
+            thumbUrl: urlStr,
+            title: lower.split('/').pop() || 'seed_image',
+            domain: parsed.hostname,
+            width: 800,
+            height: 600,
+            mime: 'image/jpeg',
+          });
+        }
+        continue;
+      }
+
+      // Crawl HTTP folder/index page or JSON list for image links
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const resp = await fetch(urlStr, {
+        headers: { 'User-Agent': 'ScrapediaDatasetBuilder/1.0' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) continue;
+
+      const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ctype.startsWith('image/')) {
+        if (!seen.has(urlStr)) {
+          seen.add(urlStr);
+          out.push({
+            url: urlStr,
+            thumbUrl: urlStr,
+            title: 'seed_image',
+            domain: parsed.hostname,
+            width: 800,
+            height: 600,
+            mime: ctype.split(';')[0],
+          });
+        }
+        continue;
+      }
+
+      if (ctype.includes('json') || ctype.includes('html') || ctype.includes('text')) {
+        const body = (await resp.text()).slice(0, 300_000);
+        const matches = body.matchAll(/(?:href|src)=["']([^"']+\.(?:jpe?g|png|webp)(?:\?[^"']*)?)["']|(https?:\/\/[^\s"'<>]+\.(?:jpe?g|png|webp)(?:\?[^\s"'<>]*)?)/gi);
+        for (const m of matches) {
+          const link = m[1] || m[2];
+          if (!link) continue;
+          try {
+            const abs = validateExternalImageUrl(new URL(link, urlStr).toString());
+            const absStr = abs.toString();
+            if (!seen.has(absStr)) {
+              seen.add(absStr);
+              out.push({
+                url: absStr,
+                thumbUrl: absStr,
+                title: abs.pathname.split('/').pop() || 'indexed_image',
+                domain: abs.hostname,
+                width: 800,
+                height: 600,
+                mime: 'image/jpeg',
+              });
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
 export async function searchImagesBatch(
   query: string,
   iteration: number,
-  strategyMode: string
+  strategyMode: string,
+  crawlOptions?: {
+    crawlMode?: string;
+    seedUrlsText?: string;
+  }
 ): Promise<SearchCandidate[]> {
+  const mode = crawlOptions?.crawlMode || 'multi_source_web';
+  if (mode === 'seed_urls') {
+    const allSeed = await extractCandidatesFromSeedUrls(crawlOptions?.seedUrlsText || '');
+    const pageSize = 20;
+    const start = iteration * pageSize;
+    return allSeed.slice(start, start + pageSize);
+  }
+  if (mode === 'local_folder_colab') {
+    return [];
+  }
+
   const variants = buildQueryVariations(query, strategyMode);
   const activeQuery = variants[iteration % variants.length];
   const offset = Math.floor(iteration / variants.length) * 25;
 
   const [wiki, openverse] = await Promise.all([
-    searchWikimediaCommons(activeQuery, offset, 25),
-    searchOpenverseImages(activeQuery, Math.floor(iteration / variants.length) + 1, 15),
+    mode === 'openverse_only'
+      ? Promise.resolve([])
+      : searchWikimediaCommons(activeQuery, offset, 25),
+    mode === 'wikimedia_only'
+      ? Promise.resolve([])
+      : searchOpenverseImages(activeQuery, Math.floor(iteration / variants.length) + 1, 15),
   ]);
 
   const deduped = new Map<string, SearchCandidate>();

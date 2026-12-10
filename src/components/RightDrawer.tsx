@@ -8,7 +8,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { MODULE_CATALOG } from '../data/defaultPipeline';
+import { buildProjectRustfsPrefix } from '../data/defaultPipeline';
 import {
+  CrawlMode,
   EdgeColor,
   FlowEdge,
   FlowNode,
@@ -28,6 +30,8 @@ interface RightDrawerProps {
   onConnectNodes: (sourceId: string, targetId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
+  projectName: string;
+  activeVersion: string;
   targetClass: string;
   authToken: string | null;
   geminiConfigured: boolean;
@@ -47,6 +51,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   onConnectNodes,
   onUpdateEdge,
   onDeleteEdge,
+  projectName,
+  activeVersion,
   targetClass,
   authToken,
   geminiConfigured,
@@ -58,8 +64,6 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     flow_control: false,
     tools: true,
-    opencv: false,
-    quality: false,
     storage: false,
   });
 
@@ -195,21 +199,87 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 <div className="space-y-3">
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Search Query
+                      Crawl Source Mode
                     </label>
-                    <input
-                      type="text"
-                      value={selectedNode.config.searchQuery || ''}
-                      onChange={(e) =>
-                        onUpdateNodeConfig(
-                          selectedNode.id,
-                          { searchQuery: e.target.value },
-                          `Query ${e.target.value || 'object'}`
-                        )
-                      }
-                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
-                    />
+                    <select
+                      value={selectedNode.config.crawlMode || 'multi_source_web'}
+                      onChange={(e) => {
+                        const mode = e.target.value as CrawlMode;
+                        const sub =
+                          mode === 'seed_urls'
+                            ? 'Seed URLs'
+                            : mode === 'local_folder_colab'
+                              ? 'Colab folder'
+                              : `Query ${selectedNode.config.searchQuery || targetClass}`;
+                        onUpdateNodeConfig(selectedNode.id, { crawlMode: mode }, sub);
+                      }}
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] text-zinc-900 border border-black/[0.06]"
+                    >
+                      <option value="multi_source_web">
+                        Web Search (Wikimedia + Openverse)
+                      </option>
+                      <option value="wikimedia_only">Wikimedia Commons Only</option>
+                      <option value="openverse_only">Openverse Stock Only</option>
+                      <option value="seed_urls">Seed URLs / Directory Index</option>
+                      <option value="local_folder_colab">
+                        Local / Google Drive Folder (Colab)
+                      </option>
+                    </select>
                   </div>
+
+                  {selectedNode.config.crawlMode === 'seed_urls' ? (
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Seed Image URLs / HTTP Folder Index
+                      </label>
+                      <textarea
+                        rows={3}
+                        placeholder="https://example.com/images/&#10;https://example.com/photo.jpg"
+                        value={selectedNode.config.seedUrlsText || ''}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, { seedUrlsText: e.target.value })
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono text-zinc-900 border border-black/[0.06] focus:outline-none"
+                      />
+                    </div>
+                  ) : selectedNode.config.crawlMode === 'local_folder_colab' ? (
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Local / Google Drive Folder Path
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="/content/drive/MyDrive/raw_images"
+                        value={selectedNode.config.localFolderPath || ''}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, { localFolderPath: e.target.value })
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] font-mono text-zinc-900 border border-black/[0.06] focus:outline-none"
+                      />
+                      <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
+                        Export and run the Colab CUDA script to ingest images from this directory.
+                      </p>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Search Query
+                      </label>
+                      <input
+                        type="text"
+                        value={selectedNode.config.searchQuery || ''}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(
+                            selectedNode.id,
+                            { searchQuery: e.target.value },
+                            `Query ${e.target.value || 'object'}`
+                          )
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 border border-black/[0.06] focus:outline-none focus:ring-2 focus:ring-zinc-900/15"
+                      />
+                    </div>
+                  )}
+
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
                       Detection Class Label
@@ -638,19 +708,17 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Key Prefix
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="datasets/"
-                      value={selectedNode.config.rustfsPrefix ?? ''}
-                      onChange={(e) =>
-                        onUpdateNodeConfig(selectedNode.id, { rustfsPrefix: e.target.value })
-                      }
-                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
-                    />
+                  <div className="rounded-xl p-3 bg-white border border-black/[0.06] space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-zinc-700">
+                      <span>Project-Managed Storage Path</span>
+                      <span className="font-mono text-zinc-500">{activeVersion}</span>
+                    </div>
+                    <div className="text-[11.5px] font-mono text-zinc-800 break-all">
+                      {buildProjectRustfsPrefix(projectName, activeVersion)}
+                    </div>
+                    <p className="text-[11px] text-zinc-500 leading-snug">
+                      Path is structured automatically by Project &amp; Active Version from the header switcher.
+                    </p>
                   </div>
                   <div
                     className={`rounded-xl p-3 border text-[11.5px] space-y-2 ${
@@ -892,47 +960,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 )}
               </div>
 
-              {/* Collapsed sections matching reference rhythm */}
-              <div>
-                <button
-                  type="button"
-                  onClick={() => toggleSection('opencv')}
-                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
-                >
-                  {openSections.opencv ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
-                  )}
-                  <span>OpenCV & CUDA</span>
-                </button>
-                {openSections.opencv && (
-                  <p className="text-[11.5px] text-zinc-500 pl-6 py-1.5 leading-relaxed">
-                    Letterbox resize, perceptual hash deduplication, and Laplacian sharpness filtering before SAM 3.1 GPU inference.
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <button
-                  type="button"
-                  onClick={() => toggleSection('quality')}
-                  className="w-full flex items-center gap-2 py-1.5 text-left text-[13.5px] font-semibold text-zinc-900 cursor-pointer"
-                >
-                  {openSections.quality ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-600" />
-                  )}
-                  <span>SAM 3.1 Quality Gate</span>
-                </button>
-                {openSections.quality && (
-                  <p className="text-[11.5px] text-zinc-500 pl-6 py-1.5 leading-relaxed">
-                    Validates object presence, segmentation IoU confidence, and bounding-box coverage ratio.
-                  </p>
-                )}
-              </div>
-
+              {/* RustFS Storage section */}
               <div>
                 <button
                   type="button"

@@ -2,9 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crop,
   Download,
-  FileText,
   HardDriveUpload,
-  MoreHorizontal,
+  Minus,
   Pencil,
   Play,
   Plus,
@@ -17,8 +16,8 @@ import {
   ShieldCheck,
   Square,
   Tag,
+  Terminal,
   Wand2,
-  Minus,
 } from 'lucide-react';
 import { MODULE_CATALOG } from '../data/defaultPipeline';
 import {
@@ -37,6 +36,7 @@ interface FlowCanvasProps {
   isRunning: boolean;
   activeStage: string | null;
   progressText: string | null;
+  consoleOpen: boolean;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onMoveNode: (id: string, x: number, y: number) => void;
@@ -44,8 +44,6 @@ interface FlowCanvasProps {
   onRunPipeline: () => void;
   onStopPipeline: () => void;
   onSavePipeline: () => void;
-  onOpenTemplates: () => void;
-  onOpenColabExport: () => void;
   onOpenStrategySettings: () => void;
   onResetLayout: () => void;
   onAutoOptimize: () => void;
@@ -250,6 +248,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   isRunning,
   activeStage,
   progressText,
+  consoleOpen,
   onSelectNode,
   onSelectEdge,
   onMoveNode,
@@ -257,8 +256,6 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onRunPipeline,
   onStopPipeline,
   onSavePipeline,
-  onOpenTemplates,
-  onOpenColabExport,
   onOpenStrategySettings,
   onResetLayout,
   onAutoOptimize,
@@ -709,22 +706,14 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         </button>
       </div>
 
-      {/* Bottom-Center: Floating Action Toolbar (matches reference image 1:1) */}
+      {/* Bottom-Center: Canvas Action Toolbar (no duplicate rail links) */}
       <div
         className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 bg-[#F4F5F6]/95 backdrop-blur-sm rounded-full px-2.5 py-1.5 shadow-[0_2px_12px_rgba(0,0,0,0.06)] border border-black/[0.04] flex items-center gap-1"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <button
           type="button"
-          title="Flow Presets & Templates"
-          onClick={onOpenTemplates}
-          className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"
-        >
-          <FileText className="w-4 h-4" strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          title="Save Pipeline"
+          title="Save Project Flow"
           onClick={onSavePipeline}
           className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"
         >
@@ -732,15 +721,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         </button>
         <button
           type="button"
-          title="Export Google Colab CUDA Script"
-          onClick={onOpenColabExport}
-          className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"
-        >
-          <Download className="w-4 h-4" strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          title="Pipeline Strategy Settings"
+          title="Loop & Strategy Settings"
           onClick={onOpenStrategySettings}
           className="w-9 h-9 rounded-full bg-[#111214] text-white flex items-center justify-center hover:bg-zinc-800 transition-colors cursor-pointer"
         >
@@ -748,7 +729,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         </button>
         <button
           type="button"
-          title="Reset Canvas Layout"
+          title="Reset Canvas Zoom & Layout"
           onClick={() => {
             setZoom(1);
             setPan({ x: 0, y: 0 });
@@ -768,11 +749,15 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         </button>
         <button
           type="button"
-          title="Live Execution Logs"
+          title={consoleOpen ? 'Hide Terminal Console' : 'Open Terminal Console'}
           onClick={onToggleLogs}
-          className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"
+          className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            consoleOpen
+              ? 'bg-zinc-900/10 text-zinc-950'
+              : 'text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04]'
+          }`}
         >
-          <MoreHorizontal className="w-4 h-4" strokeWidth={1.8} />
+          <Terminal className="w-4 h-4" strokeWidth={1.8} />
         </button>
       </div>
 

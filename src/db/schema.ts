@@ -45,6 +45,8 @@ export const pipelines = scrapediaSchema.table('pipelines', {
   name: text('name').notNull(),
   targetClass: text('target_class').notNull(),
   targetCount: integer('target_count').notNull().default(500),
+  activeVersion: text('active_version').notNull().default('v1'),
+  versionsJson: jsonb('versions_json').notNull().default(['v1']),
   nodesJson: jsonb('nodes_json').notNull(),
   edgesJson: jsonb('edges_json').notNull(),
   strategyConfigJson: jsonb('strategy_config_json').notNull(),
@@ -63,6 +65,7 @@ export const scrapeRuns = scrapediaSchema.table('scrape_runs', {
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
+  datasetVersion: text('dataset_version').notNull().default('v1'),
   status: text('status').notNull().default('queued'),
   searchQuery: text('search_query').notNull(),
   targetCount: integer('target_count').notNull(),
@@ -90,6 +93,7 @@ export const datasetItems = scrapediaSchema.table('dataset_items', {
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
     .notNull(),
+  datasetVersion: text('dataset_version').notNull().default('v1'),
   sourceUrl: text('source_url').notNull(),
   sourceDomain: text('source_domain').notNull(),
   filename: text('filename').notNull(),

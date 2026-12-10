@@ -1,8 +1,8 @@
-import { FlowEdge, FlowNode, NodeKind, NodePalette } from '../types/scrapedia';
+import { CrawlMode, FlowEdge, FlowNode, NodeKind, NodePalette } from '../types/scrapedia';
 
 export interface CatalogModuleDef {
   kind: NodeKind;
-  section: 'flow_control' | 'triggers' | 'actions' | 'opencv' | 'sam' | 'storage';
+  section: 'flow_control' | 'triggers' | 'actions' | 'storage';
   title: string;
   description: string;
   defaultSubtitle: string;
@@ -14,7 +14,7 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     kind: 'image_search',
     section: 'triggers',
     title: 'Image Search',
-    description: 'Queries hundreds of images by keyword and object class.',
+    description: 'Crawls web search, seed URLs, or Colab folder by query.',
     defaultSubtitle: 'Query 500 imgs',
     palette: 'blush',
   },
@@ -70,11 +70,190 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     kind: 'rustfs_upload',
     section: 'storage',
     title: 'RustFS Upload',
-    description: 'Streams verified images & labels to RustFS S3 bucket.',
+    description: 'Streams versioned images & labels to RustFS S3 bucket.',
     defaultSubtitle: 'Stream to S3',
     palette: 'charcoal',
   },
 ];
+
+export function slugifyProjectName(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'dataset-project'
+  );
+}
+
+export function buildProjectRustfsPrefix(projectName: string, version: string): string {
+  const slug = slugifyProjectName(projectName);
+  const ver = version.trim().replace(/[^a-zA-Z0-9._-]+/g, '') || 'v1';
+  return `projects/${slug}/${ver}/`;
+}
+
+export interface ProjectGeneratorInput {
+  name: string;
+  targetClass: string;
+  searchQuery: string;
+  crawlMode: CrawlMode;
+  seedUrlsText?: string;
+  localFolderPath?: string;
+  targetCount: number;
+  batchSize: number;
+  maxIterations: number;
+  strategyMode: 'multi_angle_industrial' | 'diverse_context' | 'strict_single_query';
+  resizeWidth: number;
+  resizeHeight: number;
+  cropMode: 'letterbox' | 'sam_bbox_crop' | 'center_crop';
+  blurThreshold: number;
+  detectorMode: 'colab_sam3_cuda' | 'gemini_vision';
+  samModel: 'sam3.1_hiera_large' | 'sam3.1_hiera_base_plus' | 'sam3.1_hiera_tiny';
+  samConfidenceThreshold: number;
+  colabWorkerUrl?: string;
+  annotationFormat: 'yolo_txt' | 'coco_json' | 'both';
+  rustfsBucket: string;
+  version: string;
+}
+
+export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
+  nodes: FlowNode[];
+  edges: FlowEdge[];
+} {
+  const prefix = buildProjectRustfsPrefix(input.name || input.targetClass, input.version || 'v1');
+  const searchSub =
+    input.crawlMode === 'seed_urls'
+      ? 'Seed URLs'
+      : input.crawlMode === 'local_folder_colab'
+        ? 'Colab folder'
+        : `Query ${input.targetClass}`;
+
+  const nodes: FlowNode[] = [
+    {
+      id: 'node_search',
+      kind: 'image_search',
+      title: 'Image Search',
+      subtitle: searchSub,
+      palette: 'blush',
+      x: 195,
+      y: 72,
+      config: {
+        crawlMode: input.crawlMode,
+        searchQuery: input.searchQuery,
+        targetClass: input.targetClass,
+        seedUrlsText: input.seedUrlsText || '',
+        localFolderPath: input.localFolderPath || '',
+        batchSize: input.batchSize,
+      },
+    },
+    {
+      id: 'node_extract',
+      kind: 'extract_fetch',
+      title: 'Extract & Fetch',
+      subtitle: `Batch ${input.batchSize} streams`,
+      palette: 'sky',
+      x: 410,
+      y: 72,
+      config: {
+        batchSize: input.batchSize,
+      },
+    },
+    {
+      id: 'node_preprocess',
+      kind: 'opencv_preprocess',
+      title: 'OpenCV Crop',
+      subtitle: `${input.resizeWidth}px · Blur ${input.blurThreshold}`,
+      palette: 'neutral',
+      x: 410,
+      y: 238,
+      config: {
+        resizeWidth: input.resizeWidth,
+        resizeHeight: input.resizeHeight,
+        cropMode: input.cropMode,
+        blurThreshold: input.blurThreshold,
+      },
+    },
+    {
+      id: 'node_sam',
+      kind: 'sam_detect',
+      title: 'SAM 3.1 Detect',
+      subtitle: input.detectorMode === 'gemini_vision' ? 'Vision bbox gate' : 'CUDA mask verify',
+      palette: 'sage',
+      x: 245,
+      y: 368,
+      config: {
+        samModel: input.samModel,
+        detectorMode: input.detectorMode,
+        samConfidenceThreshold: input.samConfidenceThreshold,
+        minAreaRatio: 0.08,
+        maxAreaRatio: 0.88,
+        colabWorkerUrl: input.colabWorkerUrl || '',
+      },
+    },
+    {
+      id: 'node_loop',
+      kind: 'loop_strategy',
+      title: 'Loop Strategy',
+      subtitle: `Target ${input.targetCount} imgs`,
+      palette: 'lavender',
+      x: 530,
+      y: 368,
+      config: {
+        targetCount: input.targetCount,
+        maxIterations: input.maxIterations,
+        strategyMode: input.strategyMode,
+      },
+    },
+    {
+      id: 'node_gate',
+      kind: 'quality_gate',
+      title: 'Quality Gate',
+      subtitle: `Min score ${input.samConfidenceThreshold.toFixed(2)}`,
+      palette: 'blush',
+      x: 410,
+      y: 498,
+      config: {
+        samConfidenceThreshold: input.samConfidenceThreshold,
+        blurThreshold: input.blurThreshold,
+      },
+    },
+    {
+      id: 'node_pack',
+      kind: 'yolo_pack',
+      title: 'YOLO Labels',
+      subtitle:
+        input.annotationFormat === 'coco_json'
+          ? 'Export COCO JSON'
+          : input.annotationFormat === 'both'
+            ? 'YOLO + COCO'
+            : 'Export bbox txt',
+      palette: 'lavender',
+      x: 245,
+      y: 625,
+      config: {
+        annotationFormat: input.annotationFormat,
+      },
+    },
+    {
+      id: 'node_rustfs',
+      kind: 'rustfs_upload',
+      title: 'RustFS Store',
+      subtitle: `${input.version || 'v1'} · Upload S3`,
+      palette: 'charcoal',
+      x: 660,
+      y: 575,
+      config: {
+        rustfsBucket: input.rustfsBucket || 'scrapedia-datasets',
+        rustfsPrefix: prefix,
+      },
+    },
+  ];
+
+  return {
+    nodes,
+    edges: DEFAULT_EDGES.map((e) => ({ ...e })),
+  };
+}
 
 export const DEFAULT_NODES: FlowNode[] = [
   {
@@ -86,6 +265,7 @@ export const DEFAULT_NODES: FlowNode[] = [
     x: 195,
     y: 72,
     config: {
+      crawlMode: 'multi_source_web',
       searchQuery: 'forklift',
       targetClass: 'forklift',
       batchSize: 12,
@@ -178,13 +358,13 @@ export const DEFAULT_NODES: FlowNode[] = [
     id: 'node_rustfs',
     kind: 'rustfs_upload',
     title: 'RustFS Store',
-    subtitle: 'Upload dataset',
+    subtitle: 'v1 · Upload S3',
     palette: 'charcoal',
     x: 660,
     y: 575,
     config: {
       rustfsBucket: 'scrapedia-datasets',
-      rustfsPrefix: 'datasets/forklift_v1/',
+      rustfsPrefix: 'projects/industrial-forklift/v1/',
     },
   },
 ];

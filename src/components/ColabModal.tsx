@@ -6,8 +6,11 @@ interface ColabModalProps {
   onClose: () => void;
   exportParams: {
     pipelineName: string;
+    crawlMode?: string;
     searchQuery: string;
     targetClass: string;
+    seedUrlsText?: string;
+    localFolderPath?: string;
     targetCount: number;
     resizeWidth: number;
     resizeHeight: number;

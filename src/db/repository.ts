@@ -40,10 +40,18 @@ export interface PipelineRecord {
   name: string;
   targetClass: string;
   targetCount: number;
+  activeVersion: string;
+  versionsJson: string[];
   nodesJson: unknown;
   edgesJson: unknown;
   strategyConfigJson: unknown;
   rustfsConfigId: number | null;
+  itemCounts?: {
+    total: number;
+    passed: number;
+    rejected: number;
+    uploaded: number;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -52,6 +60,7 @@ export interface ScrapeRunRecord {
   id: number;
   pipelineId: number;
   userId: number;
+  datasetVersion: string;
   status: string;
   searchQuery: string;
   targetCount: number;
@@ -73,6 +82,7 @@ export interface DatasetItemRecord {
   runId: number;
   pipelineId: number;
   userId: number;
+  datasetVersion: string;
   sourceUrl: string;
   sourceDomain: string;
   filename: string;
@@ -228,6 +238,8 @@ async function ensurePostgresSchema(): Promise<void> {
           name text NOT NULL,
           target_class text NOT NULL,
           target_count integer NOT NULL DEFAULT 500,
+          active_version text NOT NULL DEFAULT 'v1',
+          versions_json jsonb NOT NULL DEFAULT '["v1"]'::jsonb,
           nodes_json jsonb NOT NULL,
           edges_json jsonb NOT NULL,
           strategy_config_json jsonb NOT NULL,
@@ -236,10 +248,16 @@ async function ensurePostgresSchema(): Promise<void> {
           updated_at timestamp NOT NULL DEFAULT now()
         );
 
+        ALTER TABLE scrapedia.pipelines
+          ADD COLUMN IF NOT EXISTS active_version text NOT NULL DEFAULT 'v1';
+        ALTER TABLE scrapedia.pipelines
+          ADD COLUMN IF NOT EXISTS versions_json jsonb NOT NULL DEFAULT '["v1"]'::jsonb;
+
         CREATE TABLE IF NOT EXISTS scrapedia.scrape_runs (
           id serial PRIMARY KEY,
           pipeline_id integer NOT NULL REFERENCES scrapedia.pipelines(id) ON DELETE CASCADE,
           user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          dataset_version text NOT NULL DEFAULT 'v1',
           status text NOT NULL DEFAULT 'queued',
           search_query text NOT NULL,
           target_count integer NOT NULL,
@@ -256,11 +274,15 @@ async function ensurePostgresSchema(): Promise<void> {
           completed_at timestamp
         );
 
+        ALTER TABLE scrapedia.scrape_runs
+          ADD COLUMN IF NOT EXISTS dataset_version text NOT NULL DEFAULT 'v1';
+
         CREATE TABLE IF NOT EXISTS scrapedia.dataset_items (
           id serial PRIMARY KEY,
           run_id integer NOT NULL REFERENCES scrapedia.scrape_runs(id) ON DELETE CASCADE,
           pipeline_id integer NOT NULL REFERENCES scrapedia.pipelines(id) ON DELETE CASCADE,
           user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          dataset_version text NOT NULL DEFAULT 'v1',
           source_url text NOT NULL,
           source_domain text NOT NULL,
           filename text NOT NULL,
@@ -277,6 +299,9 @@ async function ensurePostgresSchema(): Promise<void> {
           preview_url text NOT NULL,
           created_at timestamp NOT NULL DEFAULT now()
         );
+
+        ALTER TABLE scrapedia.dataset_items
+          ADD COLUMN IF NOT EXISTS dataset_version text NOT NULL DEFAULT 'v1';
       `);
     })().catch((err) => {
       schemaInitPromise = null;
@@ -345,13 +370,44 @@ export const repo = {
   async listPipelines(userId: number): Promise<PipelineRecord[]> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db
         .select()
         .from(pipelines)
         .where(eq(pipelines.userId, userId))
         .orderBy(desc(pipelines.updatedAt));
+      const allItems = await db
+        .select({
+          pipelineId: datasetItems.pipelineId,
+          qualityStatus: datasetItems.qualityStatus,
+          rustfsObjectKey: datasetItems.rustfsObjectKey,
+        })
+        .from(datasetItems)
+        .where(eq(datasetItems.userId, userId));
+
+      const countMap = new Map<
+        number,
+        { total: number; passed: number; rejected: number; uploaded: number }
+      >();
+      for (const item of allItems) {
+        const entry = countMap.get(item.pipelineId) || {
+          total: 0,
+          passed: 0,
+          rejected: 0,
+          uploaded: 0,
+        };
+        entry.total++;
+        if (item.qualityStatus === 'passed') entry.passed++;
+        else entry.rejected++;
+        if (item.rustfsObjectKey) entry.uploaded++;
+        countMap.set(item.pipelineId, entry);
+      }
+
       return rows.map((r) => ({
         ...r,
+        activeVersion: r.activeVersion || 'v1',
+        versionsJson: Array.isArray(r.versionsJson) && r.versionsJson.length > 0 ? (r.versionsJson as string[]) : ['v1'],
+        itemCounts: countMap.get(r.id) || { total: 0, passed: 0, rejected: 0, uploaded: 0 },
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
       }));
@@ -359,7 +415,56 @@ export const repo = {
     const store = readLocalStore();
     return store.pipelines
       .filter((p) => p.userId === userId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((p) => {
+        const items = store.datasetItems.filter(
+          (i) => i.userId === userId && i.pipelineId === p.id
+        );
+        return {
+          ...p,
+          activeVersion: p.activeVersion || 'v1',
+          versionsJson:
+            Array.isArray(p.versionsJson) && p.versionsJson.length > 0 ? p.versionsJson : ['v1'],
+          itemCounts: {
+            total: items.length,
+            passed: items.filter((i) => i.qualityStatus === 'passed').length,
+            rejected: items.filter((i) => i.qualityStatus !== 'passed').length,
+            uploaded: items.filter((i) => Boolean(i.rustfsObjectKey)).length,
+          },
+        };
+      });
+  },
+
+  async getPipeline(userId: number, pipelineId: number): Promise<PipelineRecord | null> {
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const rows = await db
+        .select()
+        .from(pipelines)
+        .where(and(eq(pipelines.id, pipelineId), eq(pipelines.userId, userId)))
+        .limit(1);
+      if (!rows[0]) return null;
+      return {
+        ...rows[0],
+        activeVersion: rows[0].activeVersion || 'v1',
+        versionsJson:
+          Array.isArray(rows[0].versionsJson) && rows[0].versionsJson.length > 0
+            ? (rows[0].versionsJson as string[])
+            : ['v1'],
+        createdAt: rows[0].createdAt.toISOString(),
+        updatedAt: rows[0].updatedAt.toISOString(),
+      };
+    }
+    const store = readLocalStore();
+    const p = store.pipelines.find((row) => row.id === pipelineId && row.userId === userId);
+    if (!p) return null;
+    return {
+      ...p,
+      activeVersion: p.activeVersion || 'v1',
+      versionsJson:
+        Array.isArray(p.versionsJson) && p.versionsJson.length > 0 ? p.versionsJson : ['v1'],
+    };
   },
 
   async savePipeline(
@@ -369,6 +474,8 @@ export const repo = {
       name: string;
       targetClass: string;
       targetCount: number;
+      activeVersion?: string;
+      versionsJson?: string[];
       nodesJson: unknown;
       edgesJson: unknown;
       strategyConfigJson: unknown;
@@ -376,14 +483,38 @@ export const repo = {
     }
   ): Promise<PipelineRecord> {
     const db = getDrizzleDb();
+    const activeVersion = input.activeVersion || 'v1';
+    const versionsList =
+      input.versionsJson && input.versionsJson.length > 0
+        ? Array.from(new Set([...input.versionsJson, activeVersion]))
+        : [activeVersion];
+
     if (db) {
+      await ensurePostgresSchema();
       if (input.id) {
+        const existingRows = await db
+          .select()
+          .from(pipelines)
+          .where(and(eq(pipelines.id, input.id), eq(pipelines.userId, userId)))
+          .limit(1);
+        const mergedVersions = existingRows[0]
+          ? Array.from(
+              new Set([
+                ...(Array.isArray(existingRows[0].versionsJson)
+                  ? (existingRows[0].versionsJson as string[])
+                  : ['v1']),
+                activeVersion,
+              ])
+            )
+          : versionsList;
         const updated = await db
           .update(pipelines)
           .set({
             name: input.name,
             targetClass: input.targetClass,
             targetCount: input.targetCount,
+            activeVersion,
+            versionsJson: input.versionsJson ? versionsList : mergedVersions,
             nodesJson: input.nodesJson,
             edgesJson: input.edgesJson,
             strategyConfigJson: input.strategyConfigJson,
@@ -395,6 +526,8 @@ export const repo = {
         if (updated[0]) {
           return {
             ...updated[0],
+            activeVersion: updated[0].activeVersion || 'v1',
+            versionsJson: (updated[0].versionsJson as string[]) || ['v1'],
             createdAt: updated[0].createdAt.toISOString(),
             updatedAt: updated[0].updatedAt.toISOString(),
           };
@@ -407,6 +540,8 @@ export const repo = {
           name: input.name,
           targetClass: input.targetClass,
           targetCount: input.targetCount,
+          activeVersion,
+          versionsJson: versionsList,
           nodesJson: input.nodesJson,
           edgesJson: input.edgesJson,
           strategyConfigJson: input.strategyConfigJson,
@@ -415,6 +550,8 @@ export const repo = {
         .returning();
       return {
         ...inserted[0],
+        activeVersion: inserted[0].activeVersion || 'v1',
+        versionsJson: (inserted[0].versionsJson as string[]) || ['v1'],
         createdAt: inserted[0].createdAt.toISOString(),
         updatedAt: inserted[0].updatedAt.toISOString(),
       };
@@ -428,6 +565,10 @@ export const repo = {
         existing.name = input.name;
         existing.targetClass = input.targetClass;
         existing.targetCount = input.targetCount;
+        existing.activeVersion = activeVersion;
+        existing.versionsJson = Array.from(
+          new Set([...(existing.versionsJson || ['v1']), activeVersion])
+        );
         existing.nodesJson = input.nodesJson;
         existing.edgesJson = input.edgesJson;
         existing.strategyConfigJson = input.strategyConfigJson;
@@ -443,6 +584,8 @@ export const repo = {
       name: input.name,
       targetClass: input.targetClass,
       targetCount: input.targetCount,
+      activeVersion,
+      versionsJson: versionsList,
       nodesJson: input.nodesJson,
       edgesJson: input.edgesJson,
       strategyConfigJson: input.strategyConfigJson,
@@ -453,6 +596,64 @@ export const repo = {
     store.pipelines.push(created);
     writeLocalStore(store);
     return created;
+  },
+
+  async setPipelineVersion(
+    userId: number,
+    pipelineId: number,
+    version: string,
+    addIfMissing = true
+  ): Promise<PipelineRecord | null> {
+    const cleanVer = version.trim() || 'v1';
+    const current = await this.getPipeline(userId, pipelineId);
+    if (!current) return null;
+    const versions = addIfMissing
+      ? Array.from(new Set([...(current.versionsJson || ['v1']), cleanVer]))
+      : current.versionsJson || ['v1'];
+    return this.savePipeline(userId, {
+      id: current.id,
+      name: current.name,
+      targetClass: current.targetClass,
+      targetCount: current.targetCount,
+      activeVersion: cleanVer,
+      versionsJson: versions,
+      nodesJson: current.nodesJson,
+      edgesJson: current.edgesJson,
+      strategyConfigJson: current.strategyConfigJson,
+      rustfsConfigId: current.rustfsConfigId,
+    });
+  },
+
+  async deletePipeline(
+    userId: number,
+    pipelineId: number
+  ): Promise<{ deleted: boolean; objectKeys: string[] }> {
+    const items = await this.listDatasetItems(userId, { pipelineId, limit: 5000 });
+    const objectKeys = items
+      .map((i) => i.rustfsObjectKey)
+      .filter((k): k is string => Boolean(k));
+
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const deleted = await db
+        .delete(pipelines)
+        .where(and(eq(pipelines.id, pipelineId), eq(pipelines.userId, userId)))
+        .returning();
+      return { deleted: deleted.length > 0, objectKeys };
+    }
+    const store = readLocalStore();
+    const idx = store.pipelines.findIndex((p) => p.id === pipelineId && p.userId === userId);
+    if (idx === -1) return { deleted: false, objectKeys: [] };
+    store.pipelines.splice(idx, 1);
+    store.scrapeRuns = store.scrapeRuns.filter(
+      (r) => !(r.pipelineId === pipelineId && r.userId === userId)
+    );
+    store.datasetItems = store.datasetItems.filter(
+      (i) => !(i.pipelineId === pipelineId && i.userId === userId)
+    );
+    writeLocalStore(store);
+    return { deleted: true, objectKeys };
   },
 
   async listRustfsConfigs(userId: number): Promise<RustfsConfigRecord[]> {
@@ -556,18 +757,22 @@ export const repo = {
     userId: number,
     input: {
       pipelineId: number;
+      datasetVersion?: string;
       searchQuery: string;
       targetCount: number;
       cudaDevice: string;
     }
   ): Promise<ScrapeRunRecord> {
+    const datasetVersion = input.datasetVersion || 'v1';
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const inserted = await db
         .insert(scrapeRuns)
         .values({
           pipelineId: input.pipelineId,
           userId,
+          datasetVersion,
           status: 'running',
           searchQuery: input.searchQuery,
           targetCount: input.targetCount,
@@ -586,6 +791,7 @@ export const repo = {
       id: store.nextId.scrapeRuns++,
       pipelineId: input.pipelineId,
       userId,
+      datasetVersion,
       status: 'running',
       searchQuery: input.searchQuery,
       targetCount: input.targetCount,
@@ -630,13 +836,17 @@ export const repo = {
     }
   },
 
-  async listScrapeRuns(userId: number): Promise<ScrapeRunRecord[]> {
+  async listScrapeRuns(userId: number, pipelineId?: number): Promise<ScrapeRunRecord[]> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
+      const whereClause = pipelineId
+        ? and(eq(scrapeRuns.userId, userId), eq(scrapeRuns.pipelineId, pipelineId))
+        : eq(scrapeRuns.userId, userId);
       const rows = await db
         .select()
         .from(scrapeRuns)
-        .where(eq(scrapeRuns.userId, userId))
+        .where(whereClause)
         .orderBy(desc(scrapeRuns.startedAt))
         .limit(30);
       return rows.map((r) => ({
@@ -647,7 +857,7 @@ export const repo = {
     }
     const store = readLocalStore();
     return store.scrapeRuns
-      .filter((r) => r.userId === userId)
+      .filter((r) => r.userId === userId && (!pipelineId || r.pipelineId === pipelineId))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
       .slice(0, 30);
   },
@@ -658,6 +868,7 @@ export const repo = {
     if (items.length === 0) return [];
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db.insert(datasetItems).values(items).returning();
       return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
     }
@@ -673,24 +884,121 @@ export const repo = {
     return created;
   },
 
-  async listDatasetItems(userId: number, runId?: number): Promise<DatasetItemRecord[]> {
+  async listDatasetItems(
+    userId: number,
+    filters?: {
+      pipelineId?: number;
+      runId?: number;
+      datasetVersion?: string;
+      qualityStatus?: 'passed' | 'rejected';
+      limit?: number;
+    }
+  ): Promise<DatasetItemRecord[]> {
+    const maxLimit = filters?.limit ?? 300;
     const db = getDrizzleDb();
     if (db) {
-      const whereClause = runId
-        ? and(eq(datasetItems.userId, userId), eq(datasetItems.runId, runId))
-        : eq(datasetItems.userId, userId);
+      await ensurePostgresSchema();
+      const conditions = [eq(datasetItems.userId, userId)];
+      if (filters?.pipelineId) conditions.push(eq(datasetItems.pipelineId, filters.pipelineId));
+      if (filters?.runId) conditions.push(eq(datasetItems.runId, filters.runId));
+      if (filters?.datasetVersion) {
+        conditions.push(eq(datasetItems.datasetVersion, filters.datasetVersion));
+      }
+      if (filters?.qualityStatus) {
+        conditions.push(eq(datasetItems.qualityStatus, filters.qualityStatus));
+      }
       const rows = await db
         .select()
         .from(datasetItems)
-        .where(whereClause)
+        .where(and(...conditions))
         .orderBy(desc(datasetItems.createdAt))
-        .limit(200);
+        .limit(maxLimit);
       return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
     }
     const store = readLocalStore();
     return store.datasetItems
-      .filter((item) => item.userId === userId && (!runId || item.runId === runId))
+      .filter((item) => {
+        if (item.userId !== userId) return false;
+        if (filters?.pipelineId && item.pipelineId !== filters.pipelineId) return false;
+        if (filters?.runId && item.runId !== filters.runId) return false;
+        if (filters?.datasetVersion && item.datasetVersion !== filters.datasetVersion) {
+          return false;
+        }
+        if (filters?.qualityStatus && item.qualityStatus !== filters.qualityStatus) {
+          return false;
+        }
+        return true;
+      })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 200);
+      .slice(0, maxLimit);
+  },
+
+  async deleteDatasetItems(
+    userId: number,
+    criteria: {
+      pipelineId: number;
+      itemId?: number;
+      qualityStatus?: 'passed' | 'rejected';
+      datasetVersion?: string;
+      all?: boolean;
+    }
+  ): Promise<{ deletedCount: number; objectKeys: string[] }> {
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const conditions = [
+        eq(datasetItems.userId, userId),
+        eq(datasetItems.pipelineId, criteria.pipelineId),
+      ];
+      if (criteria.itemId !== undefined) {
+        conditions.push(eq(datasetItems.id, criteria.itemId));
+      } else if (!criteria.all) {
+        if (criteria.qualityStatus) {
+          conditions.push(eq(datasetItems.qualityStatus, criteria.qualityStatus));
+        }
+        if (criteria.datasetVersion) {
+          conditions.push(eq(datasetItems.datasetVersion, criteria.datasetVersion));
+        }
+      }
+      const deleted = await db
+        .delete(datasetItems)
+        .where(and(...conditions))
+        .returning({ rustfsObjectKey: datasetItems.rustfsObjectKey });
+
+      const objectKeys = deleted
+        .map((r) => r.rustfsObjectKey)
+        .filter((k): k is string => Boolean(k));
+      return { deletedCount: deleted.length, objectKeys };
+    }
+
+    const store = readLocalStore();
+    const objectKeys: string[] = [];
+    let deletedCount = 0;
+    store.datasetItems = store.datasetItems.filter((item) => {
+      const matchUserAndProject =
+        item.userId === userId && item.pipelineId === criteria.pipelineId;
+      if (!matchUserAndProject) return true;
+
+      let shouldDelete = false;
+      if (criteria.itemId !== undefined) {
+        shouldDelete = item.id === criteria.itemId;
+      } else if (criteria.all) {
+        shouldDelete = true;
+      } else {
+        const statusOk = !criteria.qualityStatus || item.qualityStatus === criteria.qualityStatus;
+        const versionOk =
+          !criteria.datasetVersion || item.datasetVersion === criteria.datasetVersion;
+        shouldDelete = statusOk && versionOk && Boolean(criteria.qualityStatus || criteria.datasetVersion);
+      }
+
+      if (shouldDelete) {
+        deletedCount++;
+        if (item.rustfsObjectKey) objectKeys.push(item.rustfsObjectKey);
+        return false;
+      }
+      return true;
+    });
+    if (deletedCount > 0) writeLocalStore(store);
+    return { deletedCount, objectKeys };
   },
 };

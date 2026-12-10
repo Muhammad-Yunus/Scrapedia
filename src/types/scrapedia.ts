@@ -12,9 +12,19 @@ export type NodePalette = 'blush' | 'sky' | 'neutral' | 'sage' | 'lavender' | 'c
 
 export type EdgeColor = 'sky' | 'charcoal' | 'sage' | 'rose';
 
+export type CrawlMode =
+  | 'multi_source_web'
+  | 'wikimedia_only'
+  | 'openverse_only'
+  | 'seed_urls'
+  | 'local_folder_colab';
+
 export interface NodeConfig {
+  crawlMode?: CrawlMode;
   searchQuery?: string;
   targetClass?: string;
+  seedUrlsText?: string;
+  localFolderPath?: string;
   batchSize?: number;
   targetCount?: number;
   maxIterations?: number;
@@ -57,6 +67,9 @@ export interface FlowEdge {
 
 export interface DatasetItem {
   id: string | number;
+  pipelineId?: number;
+  runId?: number;
+  datasetVersion?: string;
   sourceUrl: string;
   sourceDomain: string;
   filename: string;
@@ -109,8 +122,18 @@ export interface PipelineSummary {
   name: string;
   targetClass: string;
   targetCount: number;
+  activeVersion: string;
+  versionsJson: string[];
   nodesJson: FlowNode[];
   edgesJson: FlowEdge[];
+  strategyConfigJson?: Record<string, unknown>;
   rustfsConfigId: number | null;
+  itemCounts?: {
+    total: number;
+    passed: number;
+    rejected: number;
+    uploaded: number;
+  };
+  createdAt?: string;
   updatedAt: string;
 }

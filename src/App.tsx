@@ -1,28 +1,30 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen,
-  Globe,
+  ArrowLeft,
+  Cpu,
+  Database,
+  FolderGit2,
+  GitBranch,
   HelpCircle,
-  Home,
-  Link2,
-  MoreVertical,
-  Puzzle,
-  Rocket,
-  Share2,
+  Images,
+  Plus,
+  Workflow,
   X,
 } from 'lucide-react';
 import { AuthGatePage, AuthModal } from './components/AuthModal';
 import { ColabModal } from './components/ColabModal';
 import { DatasetGalleryModal } from './components/DatasetGalleryModal';
 import { FlowCanvas } from './components/FlowCanvas';
-import { PipelinesTemplatesModal } from './components/PipelinesTemplatesModal';
+import { ProjectsView } from './components/ProjectsView';
 import { RightDrawer } from './components/RightDrawer';
 import { RustfsModal } from './components/RustfsModal';
+import { TerminalConsole, TerminalPanelMode } from './components/TerminalConsole';
 import {
+  buildProjectFlowGraph,
+  buildProjectRustfsPrefix,
   DEFAULT_EDGES,
   DEFAULT_NODES,
   MODULE_CATALOG,
-  PipelinePreset,
 } from './data/defaultPipeline';
 import {
   AuthUser,
@@ -47,10 +49,18 @@ const INITIAL_METRICS: RunMetrics = {
 };
 
 export default function App() {
+  // Primary navigation view: Project List first, then Flow Studio
+  const [activeView, setActiveView] = useState<'projects' | 'studio'>('projects');
+
+  // Active Project / Flow state
   const [nodes, setNodes] = useState<FlowNode[]>(DEFAULT_NODES);
   const [edges, setEdges] = useState<FlowEdge[]>(DEFAULT_EDGES);
   const [pipelineId, setPipelineId] = useState<number | undefined>(undefined);
-  const [pipelineName, setPipelineName] = useState('Forklift Object Detection Flow');
+  const [pipelineName, setPipelineName] = useState('Forklift Object Detection');
+  const [activeVersion, setActiveVersion] = useState('v1');
+  const [projectVersions, setProjectVersions] = useState<string[]>(['v1']);
+  const [addingVersion, setAddingVersion] = useState(false);
+  const [newVersionDraft, setNewVersionDraft] = useState('');
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
@@ -83,20 +93,29 @@ export default function App() {
   } | null>(null);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
 
-  // Execution state
+  // Execution state & docked terminal console
   const [isRunning, setIsRunning] = useState(false);
   const [activeStage, setActiveStage] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<RunMetrics>(INITIAL_METRICS);
-  const [datasetItems, setDatasetItems] = useState<DatasetItem[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
-  const [showLogsDrawer, setShowLogsDrawer] = useState(false);
+  const [terminalMode, setTerminalMode] = useState<TerminalPanelMode>('closed');
+
+  // Project-scoped gallery state
+  const [galleryProject, setGalleryProject] = useState<{
+    id: number;
+    name: string;
+    versions: string[];
+    activeVersion: string;
+    targetCount: number;
+  } | null>(null);
+  const [datasetItems, setDatasetItems] = useState<DatasetItem[]>([]);
+  const [galleryLoading, setGalleryLoading] = useState(false);
 
   // Modals
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [rustfsOpen, setRustfsOpen] = useState(false);
   const [colabOpen, setColabOpen] = useState(false);
-  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -106,15 +125,38 @@ export default function App() {
     setToast(msg);
     setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    }, 3400);
   }, []);
+
+  const loadProjectDatasetItems = useCallback(
+    async (token: string, projId?: number) => {
+      if (!projId) {
+        setDatasetItems([]);
+        return;
+      }
+      setGalleryLoading(true);
+      try {
+        const res = await fetch(`/api/dataset-items?pipelineId=${projId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const d = (await res.json()) as { items?: DatasetItem[] };
+          setDatasetItems(d.items || []);
+        }
+      } catch {
+        // ignore transient error
+      } finally {
+        setGalleryLoading(false);
+      }
+    },
+    []
+  );
 
   const refreshUserData = useCallback(async (token: string) => {
     try {
-      const [pipRes, rfsRes, itemsRes] = await Promise.all([
+      const [pipRes, rfsRes] = await Promise.all([
         fetch('/api/pipelines', { headers: { Authorization: `Bearer ${token}` } }),
         fetch('/api/rustfs-configs', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/dataset-items', { headers: { Authorization: `Bearer ${token}` } }),
       ]);
       if (pipRes.ok) {
         const d = (await pipRes.json()) as { pipelines?: PipelineSummary[] };
@@ -125,12 +167,6 @@ export default function App() {
         setRustfsConfigs(d.configs || []);
         if (d.configs && d.configs.length > 0) {
           setActiveRustfsId((prev) => prev ?? d.configs![0].id);
-        }
-      }
-      if (itemsRes.ok) {
-        const d = (await itemsRes.json()) as { items?: DatasetItem[] };
-        if (d.items && d.items.length > 0) {
-          setDatasetItems(d.items);
         }
       }
     } catch {
@@ -235,11 +271,17 @@ export default function App() {
     }
     return {
       connected: false,
-      label: 'No endpoint/keys configured (preview staging only)',
+      label: 'No endpoint/keys configured',
     };
   }, [activeRustfs, envRustfsStatus]);
 
-  // Derive unified pipeline parameters from visual nodes
+  // Structured prefix derived from Project Name & Active Version (never wild/ad-hoc)
+  const structuredRustfsPrefix = useMemo(
+    () => buildProjectRustfsPrefix(pipelineName, activeVersion),
+    [pipelineName, activeVersion]
+  );
+
+  // Derive unified pipeline parameters from visual nodes + project version
   const derivedParams = useMemo(() => {
     const searchNode = nodes.find((n) => n.kind === 'image_search');
     const preprocessNode = nodes.find((n) => n.kind === 'opencv_preprocess');
@@ -256,8 +298,11 @@ export default function App() {
 
     return {
       pipelineName,
+      crawlMode: searchNode?.config.crawlMode || 'multi_source_web',
       searchQuery,
       targetClass,
+      seedUrlsText: searchNode?.config.seedUrlsText || '',
+      localFolderPath: searchNode?.config.localFolderPath || '',
       targetCount,
       batchSize,
       maxIterations: loopNode?.config.maxIterations || 8,
@@ -282,12 +327,9 @@ export default function App() {
         activeRustfs?.bucket ||
         envRustfsStatus?.bucket ||
         'scrapedia-datasets',
-      rustfsPrefix:
-        rustfsNode?.config.rustfsPrefix?.trim() ||
-        activeRustfs?.prefix ||
-        'datasets/',
+      rustfsPrefix: structuredRustfsPrefix,
     };
-  }, [nodes, pipelineName, activeRustfs, envRustfsStatus]);
+  }, [nodes, pipelineName, structuredRustfsPrefix, activeRustfs, envRustfsStatus]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) || null,
@@ -297,6 +339,171 @@ export default function App() {
     () => edges.find((e) => e.id === selectedEdgeId) || null,
     [edges, selectedEdgeId]
   );
+
+  const openProjectInStudio = useCallback(
+    (proj: PipelineSummary) => {
+      setPipelineId(proj.id);
+      setPipelineName(proj.name);
+      const ver = proj.activeVersion || 'v1';
+      setActiveVersion(ver);
+      setProjectVersions(proj.versionsJson?.length ? proj.versionsJson : [ver]);
+      if (Array.isArray(proj.nodesJson) && proj.nodesJson.length > 0) {
+        setNodes(proj.nodesJson);
+      } else {
+        setNodes(DEFAULT_NODES);
+      }
+      if (Array.isArray(proj.edgesJson)) {
+        setEdges(proj.edgesJson);
+      } else {
+        setEdges(DEFAULT_EDGES);
+      }
+      setActiveRustfsId(proj.rustfsConfigId);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setMetrics(INITIAL_METRICS);
+      setLogs([]);
+      setActiveView('studio');
+      if (authToken) {
+        void loadProjectDatasetItems(authToken, proj.id);
+      }
+    },
+    [authToken, loadProjectDatasetItems]
+  );
+
+  const openProjectGallery = useCallback(
+    async (proj?: PipelineSummary) => {
+      const targetId = proj?.id ?? pipelineId;
+      if (!targetId) {
+        notify('Select or create a project first to view its dataset gallery.');
+        setActiveView('projects');
+        return;
+      }
+      const targetName = proj?.name ?? pipelineName;
+      const targetVer = proj?.activeVersion ?? activeVersion;
+      const targetVers = proj?.versionsJson?.length ? proj.versionsJson : projectVersions;
+      const targetGoal = proj?.targetCount ?? derivedParams.targetCount;
+
+      setGalleryProject({
+        id: targetId,
+        name: targetName,
+        versions: targetVers,
+        activeVersion: targetVer,
+        targetCount: targetGoal,
+      });
+      setGalleryOpen(true);
+      if (authToken) {
+        await loadProjectDatasetItems(authToken, targetId);
+      }
+    },
+    [
+      pipelineId,
+      pipelineName,
+      activeVersion,
+      projectVersions,
+      derivedParams.targetCount,
+      authToken,
+      loadProjectDatasetItems,
+      notify,
+    ]
+  );
+
+  const handleCreateProject = async (payload: {
+    name: string;
+    targetClass: string;
+    targetCount: number;
+    activeVersion: string;
+    nodesJson: ReturnType<typeof buildProjectFlowGraph>['nodes'];
+    edgesJson: ReturnType<typeof buildProjectFlowGraph>['edges'];
+    strategyConfigJson: Record<string, unknown>;
+  }) => {
+    if (!authToken) return;
+    const resp = await fetch('/api/pipelines', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({
+        ...payload,
+        versionsJson: [payload.activeVersion],
+        rustfsConfigId: activeRustfsId,
+      }),
+    });
+    const data = (await resp.json()) as { pipeline?: PipelineSummary; error?: string };
+    if (!resp.ok || !data.pipeline) {
+      notify(data.error || 'Could not create project.');
+      return;
+    }
+    await refreshUserData(authToken);
+    openProjectInStudio(data.pipeline);
+    notify(`Generated flow for "${data.pipeline.name}" (${data.pipeline.activeVersion}).`);
+  };
+
+  const handleDeleteProject = async (projId: number) => {
+    if (!authToken) return;
+    const resp = await fetch(`/api/pipelines/${projId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    const data = (await resp.json()) as { deleted?: boolean; rustfsCleaned?: number; error?: string };
+    if (!resp.ok || !data.deleted) {
+      notify(data.error || 'Failed to delete project.');
+      return;
+    }
+    if (pipelineId === projId) {
+      setPipelineId(undefined);
+      setActiveView('projects');
+      setDatasetItems([]);
+    }
+    await refreshUserData(authToken);
+    notify(
+      data.rustfsCleaned
+        ? `Project deleted (${data.rustfsCleaned} RustFS objects removed).`
+        : 'Project deleted.'
+    );
+  };
+
+  const handleSwitchOrCreateVersion = async (projId: number, versionStr: string) => {
+    if (!authToken) return;
+    const cleanVer = versionStr.trim().replace(/[^a-zA-Z0-9._-]+/g, '');
+    if (!cleanVer) return;
+    const resp = await fetch(`/api/pipelines/${projId}/versions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ version: cleanVer }),
+    });
+    const data = (await resp.json()) as { pipeline?: PipelineSummary; error?: string };
+    if (!resp.ok || !data.pipeline) {
+      notify(data.error || 'Failed to switch version.');
+      return;
+    }
+    if (pipelineId === projId) {
+      setActiveVersion(data.pipeline.activeVersion);
+      setProjectVersions(data.pipeline.versionsJson);
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.kind === 'rustfs_upload'
+            ? {
+                ...n,
+                subtitle: `${data.pipeline!.activeVersion} · Upload S3`,
+                config: {
+                  ...n.config,
+                  rustfsPrefix: buildProjectRustfsPrefix(
+                    data.pipeline!.name,
+                    data.pipeline!.activeVersion
+                  ),
+                },
+              }
+            : n
+        )
+      );
+    }
+    await refreshUserData(authToken);
+    notify(`Active dataset version set to ${data.pipeline.activeVersion}.`);
+  };
 
   const handleMoveNode = useCallback((id: string, x: number, y: number) => {
     setNodes((prev) => prev.map((n) => (n.id === id ? { ...n, x, y } : n)));
@@ -396,7 +603,6 @@ export default function App() {
   const handleSavePipeline = async () => {
     if (!authToken) {
       setAuthModalOpen(true);
-      notify('Sign in to save pipelines to your workspace database.');
       return;
     }
     try {
@@ -411,6 +617,8 @@ export default function App() {
           name: pipelineName,
           targetClass: derivedParams.targetClass,
           targetCount: derivedParams.targetCount,
+          activeVersion,
+          versionsJson: projectVersions,
           nodesJson: nodes,
           edgesJson: edges,
           strategyConfigJson: derivedParams,
@@ -419,14 +627,14 @@ export default function App() {
       });
       const data = (await resp.json()) as { pipeline?: PipelineSummary; error?: string };
       if (!resp.ok || !data.pipeline) {
-        notify(data.error || 'Could not save pipeline.');
+        notify(data.error || 'Could not save project flow.');
         return;
       }
       setPipelineId(data.pipeline.id);
       await refreshUserData(authToken);
-      notify('Pipeline saved.');
+      notify(`Saved "${data.pipeline.name}" (${data.pipeline.activeVersion}).`);
     } catch {
-      notify('Failed to save pipeline.');
+      notify('Failed to save project flow.');
     }
   };
 
@@ -434,7 +642,6 @@ export default function App() {
     if (isRunning) return;
     if (!authToken) {
       setAuthModalOpen(true);
-      notify('Sign in required to run pipeline.');
       return;
     }
 
@@ -442,6 +649,7 @@ export default function App() {
     setMetrics(INITIAL_METRICS);
     setLogs([]);
     setActiveStage('search');
+    setTerminalMode('normal'); // Auto-open docked terminal console on run
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -456,6 +664,7 @@ export default function App() {
         body: JSON.stringify({
           pipelineId,
           pipelineName,
+          datasetVersion: activeVersion,
           nodesJson: nodes,
           edgesJson: edges,
           rustfsConfigId: activeRustfsId,
@@ -468,7 +677,6 @@ export default function App() {
         const errData = (await resp.json().catch(() => ({}))) as { error?: string };
         const msg = errData.error || 'Pipeline execution failed to start.';
         setLogs([`[ERROR] ${msg}`]);
-        setShowLogsDrawer(true);
         notify(msg);
         return;
       }
@@ -501,24 +709,28 @@ export default function App() {
             } else if (evtName === 'metrics') {
               setMetrics(payload as RunMetrics);
             } else if (evtName === 'log') {
-              setLogs((prev) => [...prev.slice(-120), payload.line]);
+              setLogs((prev) => [...prev.slice(-240), payload.line]);
             } else if (evtName === 'item') {
-              setDatasetItems((prev) => [payload as DatasetItem, ...prev].slice(0, 120));
+              const item = payload as DatasetItem;
+              if (item.pipelineId && !pipelineId) {
+                setPipelineId(item.pipelineId);
+              }
+              setDatasetItems((prev) => [item, ...prev].slice(0, 200));
             } else if (evtName === 'error') {
               hasError = true;
-              const errMsg = String(payload.message || 'Pipeline aborted due to configuration error.');
-              setShowLogsDrawer(true);
+              const errMsg = String(payload.message || 'Pipeline aborted due to error.');
               notify(errMsg);
             } else if (evtName === 'done' && !hasError) {
               setMetrics((prev) => ({
                 ...prev,
                 ...(payload as Partial<RunMetrics>),
               }));
+              void refreshUserData(authToken);
               const uploaded = Number(payload.uploadedCount || 0);
               notify(
                 uploaded > 0
-                  ? `Completed: ${payload.passedSamCount} verified, ${uploaded} uploaded to RustFS.`
-                  : `Completed: ${payload.passedSamCount} verified (0 uploaded — ${payload.rejectedCount} rejected).`
+                  ? `Completed (${activeVersion}): ${payload.passedSamCount} approved, ${uploaded} uploaded to RustFS.`
+                  : `Completed (${activeVersion}): ${payload.passedSamCount} approved, ${payload.rejectedCount} rejected.`
               );
             }
           } catch {
@@ -541,39 +753,8 @@ export default function App() {
     abortControllerRef.current?.abort();
     setIsRunning(false);
     setActiveStage(null);
+    setLogs((prev) => [...prev, '[STOPPED] Pipeline execution aborted by user.']);
     notify('Pipeline run stopped.');
-  };
-
-  const handleApplyPreset = (preset: PipelinePreset) => {
-    setPipelineName(preset.name);
-    setNodes((prev) =>
-      prev.map((n) => {
-        if (n.kind === 'image_search') {
-          return {
-            ...n,
-            subtitle: `Query ${preset.targetClass}`,
-            config: {
-              ...n.config,
-              searchQuery: preset.searchQuery,
-              targetClass: preset.targetClass,
-            },
-          };
-        }
-        if (n.kind === 'loop_strategy') {
-          return {
-            ...n,
-            subtitle: `Target ${preset.targetCount} imgs`,
-            config: {
-              ...n.config,
-              targetCount: preset.targetCount,
-              strategyMode: preset.strategyMode,
-            },
-          };
-        }
-        return n;
-      })
-    );
-    notify(`Loaded preset: ${preset.name}`);
   };
 
   const handleAutoOptimize = () => {
@@ -595,7 +776,7 @@ export default function App() {
         if (n.kind === 'sam_detect' || n.kind === 'quality_gate') {
           return {
             ...n,
-            subtitle: n.kind === 'quality_gate' ? 'Min score 0.85' : 'CUDA mask verify',
+            subtitle: n.kind === 'quality_gate' ? 'Min score 0.85' : n.subtitle,
             config: {
               ...n.config,
               samConfidenceThreshold: 0.85,
@@ -610,8 +791,67 @@ export default function App() {
     notify('Optimized OpenCV blur & SAM 3.1 thresholds.');
   };
 
+  const handleDeleteSingleDatasetItem = async (item: DatasetItem) => {
+    if (!authToken || !galleryProject) return;
+    const itemId = Number(item.id);
+    if (!Number.isFinite(itemId)) return;
+    const resp = await fetch(`/api/dataset-items/${itemId}?pipelineId=${galleryProject.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    const data = (await resp.json()) as { deletedCount?: number; rustfsCleaned?: number; error?: string };
+    if (!resp.ok) {
+      notify(data.error || 'Could not remove dataset sample.');
+      return;
+    }
+    setDatasetItems((prev) => prev.filter((x) => x.id !== item.id));
+    await refreshUserData(authToken);
+    notify(
+      data.rustfsCleaned
+        ? `Removed ${item.filename} (database & RustFS cleaned).`
+        : `Removed ${item.filename}.`
+    );
+  };
+
+  const handleBulkDeleteDatasetItems = async (options: {
+    mode: 'status' | 'version' | 'all';
+    qualityStatus?: 'passed' | 'rejected';
+    datasetVersion?: string;
+  }) => {
+    if (!authToken || !galleryProject) return;
+    const resp = await fetch('/api/dataset-items/bulk-delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({
+        pipelineId: galleryProject.id,
+        ...options,
+      }),
+    });
+    const data = (await resp.json()) as {
+      deletedCount?: number;
+      rustfsCleaned?: number;
+      error?: string;
+    };
+    if (!resp.ok) {
+      notify(data.error || 'Bulk delete failed.');
+      return;
+    }
+    await Promise.all([
+      loadProjectDatasetItems(authToken, galleryProject.id),
+      refreshUserData(authToken),
+    ]);
+    notify(
+      `Removed ${data.deletedCount || 0} dataset sample(s)${
+        data.rustfsCleaned ? ` & ${data.rustfsCleaned} RustFS objects` : ''
+      }.`
+    );
+  };
+
   const progressText = isRunning
-    ? `Running · ${metrics.passedSamCount}/${derivedParams.batchSize}`
+    ? `Running · ${metrics.passedSamCount}/${Math.min(derivedParams.targetCount, derivedParams.batchSize, 24)}`
     : null;
 
   const handleAuthenticated = (token: string, authUser: AuthUser) => {
@@ -623,6 +863,7 @@ export default function App() {
     setAuthToken(token);
     setUser(authUser);
     setAuthChecking(false);
+    setActiveView('projects');
     notify(`Signed in as ${authUser.name || authUser.username}`);
   };
 
@@ -639,6 +880,8 @@ export default function App() {
     setActiveRustfsId(null);
     setDatasetItems([]);
     setLogs([]);
+    setPipelineId(undefined);
+    setActiveView('projects');
     notify('Signed out.');
   };
 
@@ -659,33 +902,22 @@ export default function App() {
   return (
     <div className="h-screen w-screen bg-[#C8DAD0] p-2.5 sm:p-4 flex items-center justify-center overflow-hidden">
       <div className="w-full h-full rounded-[24px] overflow-hidden flex bg-white shadow-[0_24px_70px_rgba(16,24,20,0.12)] relative">
-        {/* Far-Left Dark Navigation Rail (matches reference image 1:1) */}
+        {/* Far-Left Dark Navigation Rail — Unique, Representative, Non-Redundant Icons */}
         <nav
           aria-label="Scrapedia navigation"
           className="w-[68px] shrink-0 bg-[#111214] flex flex-col items-center justify-between py-5 select-none"
         >
-          {/* Top Stack: Brand Mark + Primary Icons */}
+          {/* Top Stack */}
           <div className="flex flex-col items-center gap-6 w-full">
-            {/* Scrapedia 3-Slanted-Bar Emblem (matches reference top-left mark) */}
             <button
               type="button"
-              title="Scrapedia Studio"
-              onClick={() => {
-                setGalleryOpen(false);
-                setRustfsOpen(false);
-                setColabOpen(false);
-              }}
+              title="Scrapedia Projects"
+              onClick={() => setActiveView('projects')}
               className="w-10 h-10 flex items-center justify-center cursor-pointer"
             >
               <svg width="26" height="22" viewBox="0 0 26 22" fill="none">
-                <path
-                  d="M2.5 19L7.5 3H11.5L6.5 19H2.5Z"
-                  fill="#FFFFFF"
-                />
-                <path
-                  d="M10.5 19L15.5 3H19.5L14.5 19H10.5Z"
-                  fill="#FFFFFF"
-                />
+                <path d="M2.5 19L7.5 3H11.5L6.5 19H2.5Z" fill="#FFFFFF" />
+                <path d="M10.5 19L15.5 3H19.5L14.5 19H10.5Z" fill="#FFFFFF" />
                 <rect x="20" y="3" width="4" height="16" rx="0.5" fill="#FFFFFF" />
               </svg>
             </button>
@@ -693,87 +925,82 @@ export default function App() {
             <div className="flex flex-col items-center gap-2.5">
               <button
                 type="button"
-                title="Flow Canvas"
+                title="Dataset Projects List"
+                onClick={() => setActiveView('projects')}
+                className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  activeView === 'projects'
+                    ? 'bg-[#2B2D31] text-white'
+                    : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <FolderGit2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+              </button>
+
+              <button
+                type="button"
+                title="Visual Flow Studio"
                 onClick={() => {
-                  setGalleryOpen(false);
-                  setRustfsOpen(false);
-                  setColabOpen(false);
+                  if (!pipelineId && savedPipelines.length > 0) {
+                    openProjectInStudio(savedPipelines[0]);
+                  } else {
+                    setActiveView('studio');
+                  }
                 }}
-                className="w-11 h-11 rounded-full bg-[#2B2D31] text-white flex items-center justify-center transition-colors cursor-pointer"
+                className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  activeView === 'studio'
+                    ? 'bg-[#2B2D31] text-white'
+                    : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
+                }`}
               >
-                <Home className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                <Workflow className="w-[18px] h-[18px]" strokeWidth={1.8} />
               </button>
 
               <button
                 type="button"
-                title="Pipelines & Strategy Presets"
-                onClick={() => setTemplatesOpen(true)}
-                className="w-11 h-11 rounded-full text-[#8E9299] hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
+                title="Project Dataset Gallery"
+                onClick={() => void openProjectGallery()}
+                className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  galleryOpen
+                    ? 'bg-[#2B2D31] text-white'
+                    : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
+                }`}
               >
-                <Share2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                <Images className="w-[18px] h-[18px]" strokeWidth={1.8} />
               </button>
 
               <button
                 type="button"
-                title={`Dataset Gallery (${datasetItems.length})`}
-                onClick={() => setGalleryOpen(true)}
-                className="w-11 h-11 rounded-full text-[#8E9299] hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer relative"
-              >
-                <Puzzle className="w-[18px] h-[18px]" strokeWidth={1.8} />
-              </button>
-
-              <button
-                type="button"
-                title="RustFS S3 Storage"
+                title="RustFS S3 Storage Config"
                 onClick={() => setRustfsOpen(true)}
-                className="w-11 h-11 rounded-full text-[#8E9299] hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
+                className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  rustfsOpen
+                    ? 'bg-[#2B2D31] text-white'
+                    : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
+                }`}
               >
-                <Link2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                <Database className="w-[18px] h-[18px]" strokeWidth={1.8} />
               </button>
 
               <button
                 type="button"
                 title="Google Colab CUDA Runner"
                 onClick={() => setColabOpen(true)}
-                className="w-11 h-11 rounded-full text-[#8E9299] hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
+                className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                  colabOpen
+                    ? 'bg-[#2B2D31] text-white'
+                    : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
+                }`}
               >
-                <Globe className="w-[18px] h-[18px]" strokeWidth={1.8} />
-              </button>
-
-              <button
-                type="button"
-                title="Account & Settings"
-                onClick={() => setAuthModalOpen(true)}
-                className="w-11 h-11 rounded-full text-[#8E9299] hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <MoreVertical className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                <Cpu className="w-[18px] h-[18px]" strokeWidth={1.8} />
               </button>
             </div>
           </div>
 
-          {/* Bottom Utility Icons + User Avatar */}
+          {/* Bottom Utility Icons + Account Avatar */}
           <div className="flex flex-col items-center gap-3.5">
             <button
               type="button"
-              title="Execution Logs"
-              onClick={() => setShowLogsDrawer((v) => !v)}
-              className="w-9 h-9 rounded-full text-[#8E9299] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <BookOpen className="w-[17px] h-[17px]" strokeWidth={1.8} />
-            </button>
-
-            <button
-              type="button"
-              title="Export Colab CUDA Script"
-              onClick={() => setColabOpen(true)}
-              className="w-9 h-9 rounded-full text-[#8E9299] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <Rocket className="w-[17px] h-[17px]" strokeWidth={1.8} />
-            </button>
-
-            <button
-              type="button"
-              title="Scrapedia Pipeline Guide"
+              title="Scrapedia Architecture Guide"
               onClick={() => setGuideOpen(true)}
               className="w-9 h-9 rounded-full text-[#8E9299] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
             >
@@ -782,13 +1009,13 @@ export default function App() {
 
             <button
               type="button"
-              title={user ? `Signed in as ${user.username}` : 'Sign In / Register'}
+              title={`Account (${user.username})`}
               onClick={() => setAuthModalOpen(true)}
               className="w-9 h-9 rounded-full overflow-hidden ring-1 ring-white/20 hover:ring-white/50 transition-all cursor-pointer mt-1"
             >
               <img
                 src="/src/assets/images/avatar_scrapedia_user_1796728347065.jpg"
-                alt={user ? user.username : 'Account'}
+                alt={user.username}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
@@ -796,101 +1023,204 @@ export default function App() {
           </div>
         </nav>
 
-        {/* Center Dot-Grid Flow Canvas */}
-        <FlowCanvas
-          nodes={nodes}
-          edges={edges}
-          selectedNodeId={selectedNodeId}
-          selectedEdgeId={selectedEdgeId}
-          isRunning={isRunning}
-          activeStage={activeStage}
-          progressText={progressText}
-          onSelectNode={setSelectedNodeId}
-          onSelectEdge={setSelectedEdgeId}
-          onMoveNode={handleMoveNode}
-          onAddNode={handleAddNode}
-          onRunPipeline={handleRunPipeline}
-          onStopPipeline={handleStopPipeline}
-          onSavePipeline={handleSavePipeline}
-          onOpenTemplates={() => setTemplatesOpen(true)}
-          onOpenColabExport={() => setColabOpen(true)}
-          onOpenStrategySettings={() => {
-            const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
-            if (loopNode) {
-              setSelectedNodeId(loopNode.id);
-              setSelectedEdgeId(null);
-            }
-          }}
-          onResetLayout={() => {
-            setNodes(DEFAULT_NODES);
-            setEdges(DEFAULT_EDGES);
-            notify('Canvas layout reset.');
-          }}
-          onAutoOptimize={handleAutoOptimize}
-          onToggleLogs={() => setShowLogsDrawer((v) => !v)}
-        />
-
-        {/* Right Module Catalog / Inspector Drawer */}
-        <RightDrawer
-          nodes={nodes}
-          selectedNode={selectedNode}
-          selectedEdge={selectedEdge}
-          onClearSelection={() => {
-            setSelectedNodeId(null);
-            setSelectedEdgeId(null);
-          }}
-          onAddNode={(kind) => handleAddNode(kind)}
-          onUpdateNodeConfig={handleUpdateNodeConfig}
-          onDeleteNode={handleDeleteNode}
-          onConnectNodes={handleConnectNodes}
-          onUpdateEdge={handleUpdateEdge}
-          onDeleteEdge={handleDeleteEdge}
-          targetClass={derivedParams.targetClass}
-          authToken={authToken}
-          geminiConfigured={geminiConfigured}
-          rustfsConnectionStatus={rustfsConnectionStatus}
-          onOpenRustfsModal={() => setRustfsOpen(true)}
-          onOpenColabModal={() => setColabOpen(true)}
-        />
-
-        {/* Slide-up Execution Logs & Live Metrics Popover */}
-        {showLogsDrawer && (
-          <div className="absolute bottom-20 left-24 z-30 w-[440px] max-w-[calc(100vw-120px)] bg-[#141517] text-zinc-100 rounded-2xl shadow-2xl border border-white/10 overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-white/10 flex items-center justify-between">
-              <div className="text-[12px] font-medium tabular-nums">
-                Run Inspector · Passed {metrics.passedSamCount} · Uploaded {metrics.uploadedCount} · Rejected {metrics.rejectedCount}
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setGalleryOpen(true)}
-                  className="text-[11px] text-zinc-300 hover:text-white underline cursor-pointer"
-                >
-                  Open Gallery
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowLogsDrawer(false)}
-                  className="text-zinc-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-            <div className="p-3 max-h-48 overflow-y-auto font-mono text-[11px] leading-relaxed space-y-1 scrapedia-scroll">
-              {logs.length === 0 ? (
-                <div className="text-zinc-500">
-                  Press "Run once" to start scraping, OpenCV preprocessing, and SAM 3.1 gating.
+        {/* Main Workspace: Project List OR Flow Studio */}
+        {activeView === 'projects' ? (
+          <ProjectsView
+            projects={savedPipelines}
+            activeProjectId={pipelineId}
+            geminiConfigured={geminiConfigured}
+            defaultRustfsBucket={envRustfsStatus?.bucket || activeRustfs?.bucket || 'scrapedia-datasets'}
+            onOpenProjectStudio={openProjectInStudio}
+            onOpenProjectGallery={(proj) => void openProjectGallery(proj)}
+            onCreateProject={handleCreateProject}
+            onDeleteProject={handleDeleteProject}
+            onCreateProjectVersion={handleSwitchOrCreateVersion}
+          />
+        ) : (
+          <>
+            {/* Center Column: Studio Header + Flow Canvas + Docked Terminal Console */}
+            <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+              {/* Compact Project Studio Context Bar */}
+              <div className="h-[48px] px-4 bg-white border-b border-black/[0.06] flex items-center justify-between gap-4 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('projects')}
+                    className="px-2.5 py-1.5 rounded-lg hover:bg-zinc-100 text-[12px] font-medium text-zinc-600 hover:text-zinc-950 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Projects
+                  </button>
+                  <span className="text-zinc-300">/</span>
+                  <input
+                    type="text"
+                    value={pipelineName}
+                    onChange={(e) => setPipelineName(e.target.value)}
+                    aria-label="Project name"
+                    className="text-[13.5px] font-semibold text-zinc-900 bg-transparent border-b border-transparent hover:border-zinc-200 focus:border-zinc-900 focus:outline-none px-1 py-0.5 truncate max-w-[260px]"
+                  />
                 </div>
-              ) : (
-                logs.map((line, i) => (
-                  <div key={i} className="text-zinc-300">
-                    {line}
+
+                {/* Project Dataset Version Switcher & Gallery Trigger */}
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="flex items-center gap-1.5 bg-[#F4F5F5] rounded-xl px-2.5 py-1">
+                    <GitBranch className="w-3.5 h-3.5 text-zinc-500" />
+                    <select
+                      aria-label="Active dataset version"
+                      value={activeVersion}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (pipelineId) {
+                          void handleSwitchOrCreateVersion(pipelineId, v);
+                        } else {
+                          setActiveVersion(v);
+                        }
+                      }}
+                      className="bg-transparent text-[12px] font-mono font-medium text-zinc-800 focus:outline-none cursor-pointer"
+                    >
+                      {projectVersions.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                    {addingVersion ? (
+                      <div className="flex items-center gap-1 ml-1">
+                        <input
+                          type="text"
+                          value={newVersionDraft}
+                          onChange={(e) => setNewVersionDraft(e.target.value)}
+                          placeholder="v2"
+                          className="w-14 bg-white rounded-md px-1.5 py-0.5 text-[11.5px] font-mono border border-black/10"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const clean = newVersionDraft.trim();
+                            if (!clean) return;
+                            if (pipelineId) {
+                              await handleSwitchOrCreateVersion(pipelineId, clean);
+                            } else {
+                              setProjectVersions((prev) => Array.from(new Set([...prev, clean])));
+                              setActiveVersion(clean);
+                            }
+                            setAddingVersion(false);
+                            setNewVersionDraft('');
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-[#111214] text-white text-[11px] font-medium cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        title="Create new dataset version"
+                        onClick={() => {
+                          const nextNum =
+                            projectVersions.reduce((max, v) => {
+                              const m = /^v(\d+)$/i.exec(v);
+                              return m ? Math.max(max, Number(m[1])) : max;
+                            }, 1) + 1;
+                          setNewVersionDraft(`v${nextNum}`);
+                          setAddingVersion(true);
+                        }}
+                        className="p-0.5 rounded-md text-zinc-500 hover:text-zinc-900 hover:bg-white cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                ))
-              )}
+
+                  <button
+                    type="button"
+                    onClick={() => void openProjectGallery()}
+                    className="px-3 py-1.5 rounded-xl bg-[#F4F5F5] hover:bg-zinc-200 text-[12px] font-medium text-zinc-800 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Images className="w-3.5 h-3.5" />
+                    <span>Gallery</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Flow Canvas */}
+              <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
+                <FlowCanvas
+                  nodes={nodes}
+                  edges={edges}
+                  selectedNodeId={selectedNodeId}
+                  selectedEdgeId={selectedEdgeId}
+                  isRunning={isRunning}
+                  activeStage={activeStage}
+                  progressText={progressText}
+                  consoleOpen={terminalMode !== 'closed'}
+                  onSelectNode={setSelectedNodeId}
+                  onSelectEdge={setSelectedEdgeId}
+                  onMoveNode={handleMoveNode}
+                  onAddNode={handleAddNode}
+                  onRunPipeline={handleRunPipeline}
+                  onStopPipeline={handleStopPipeline}
+                  onSavePipeline={handleSavePipeline}
+                  onOpenStrategySettings={() => {
+                    const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
+                    if (loopNode) {
+                      setSelectedNodeId(loopNode.id);
+                      setSelectedEdgeId(null);
+                    }
+                  }}
+                  onResetLayout={() => {
+                    setNodes(DEFAULT_NODES);
+                    setEdges(DEFAULT_EDGES);
+                    notify('Canvas layout reset.');
+                  }}
+                  onAutoOptimize={handleAutoOptimize}
+                  onToggleLogs={() =>
+                    setTerminalMode((curr) => (curr === 'closed' ? 'normal' : 'closed'))
+                  }
+                />
+
+                {/* Docked Code-Editor-Style Execution Console */}
+                <TerminalConsole
+                  mode={terminalMode}
+                  onChangeMode={setTerminalMode}
+                  isRunning={isRunning}
+                  activeStage={activeStage}
+                  metrics={metrics}
+                  batchCap={derivedParams.batchSize}
+                  targetCount={derivedParams.targetCount}
+                  activeVersion={activeVersion}
+                  logs={logs}
+                  onClearLogs={() => setLogs([])}
+                  onOpenGallery={() => void openProjectGallery()}
+                />
+              </div>
             </div>
-          </div>
+
+            {/* Right Module Catalog / Inspector Drawer */}
+            <RightDrawer
+              nodes={nodes}
+              selectedNode={selectedNode}
+              selectedEdge={selectedEdge}
+              onClearSelection={() => {
+                setSelectedNodeId(null);
+                setSelectedEdgeId(null);
+              }}
+              onAddNode={(kind) => handleAddNode(kind)}
+              onUpdateNodeConfig={handleUpdateNodeConfig}
+              onDeleteNode={handleDeleteNode}
+              onConnectNodes={handleConnectNodes}
+              onUpdateEdge={handleUpdateEdge}
+              onDeleteEdge={handleDeleteEdge}
+              projectName={pipelineName}
+              activeVersion={activeVersion}
+              targetClass={derivedParams.targetClass}
+              authToken={authToken}
+              geminiConfigured={geminiConfigured}
+              rustfsConnectionStatus={rustfsConnectionStatus}
+              onOpenRustfsModal={() => setRustfsOpen(true)}
+              onOpenColabModal={() => setColabOpen(true)}
+            />
+          </>
         )}
 
         {/* Quiet Floating Feedback Toast */}
@@ -913,9 +1243,15 @@ export default function App() {
       <DatasetGalleryModal
         open={galleryOpen}
         onClose={() => setGalleryOpen(false)}
+        projectName={galleryProject?.name || pipelineName}
+        projectVersions={galleryProject?.versions || projectVersions}
+        activeVersion={galleryProject?.activeVersion || activeVersion}
         items={datasetItems}
         metrics={metrics}
-        targetCount={derivedParams.targetCount}
+        targetCount={galleryProject?.targetCount || derivedParams.targetCount}
+        loading={galleryLoading}
+        onDeleteSingleItem={handleDeleteSingleDatasetItem}
+        onBulkDelete={handleBulkDeleteDatasetItems}
       />
 
       <RustfsModal
@@ -941,25 +1277,6 @@ export default function App() {
         exportParams={derivedParams}
       />
 
-      <PipelinesTemplatesModal
-        open={templatesOpen}
-        onClose={() => setTemplatesOpen(false)}
-        savedPipelines={savedPipelines}
-        onApplyPreset={handleApplyPreset}
-        onLoadSaved={(p) => {
-          setPipelineId(p.id);
-          setPipelineName(p.name);
-          if (Array.isArray(p.nodesJson) && p.nodesJson.length > 0) {
-            setNodes(p.nodesJson);
-          }
-          if (Array.isArray(p.edgesJson)) {
-            setEdges(p.edgesJson);
-          }
-          setActiveRustfsId(p.rustfsConfigId);
-          notify(`Loaded "${p.name}"`);
-        }}
-      />
-
       {guideOpen && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="bg-white rounded-[24px] w-full max-w-lg p-6 shadow-2xl border border-black/[0.08] space-y-4">
@@ -977,16 +1294,24 @@ export default function App() {
             </div>
             <div className="text-[13px] text-zinc-600 space-y-2.5 leading-relaxed">
               <p>
-                <strong className="text-zinc-900">1. Image Search & Extract:</strong> Queries hundreds of public images using multi-angle query expansion and verifies MIME streams & SHA-256 deduplication.
+                <strong className="text-zinc-900">1. Project &amp; Version Setup:</strong> Start
+                by creating a dataset project with target class, crawl mode (Web Search, Seed URLs,
+                or Colab Local Folder), and version (<code className="font-mono">v1</code>,{' '}
+                <code className="font-mono">v2</code>).
               </p>
               <p>
-                <strong className="text-zinc-900">2. OpenCV Preprocess:</strong> Resizes and letterbox-pads frames (e.g. 640×640) while filtering blurry frames via Laplacian variance.
+                <strong className="text-zinc-900">2. OpenCV Preprocess &amp; Dedup:</strong>{' '}
+                Normalizes images, deduplicates via perceptual dHash + SHA-256, and filters blurry
+                frames using Laplacian variance.
               </p>
               <p>
-                <strong className="text-zinc-900">3. SAM 3.1 CUDA & Quality Gate:</strong> Verifies target object presence, mask area bounds, and confidence score. Export the Colab CUDA notebook to run heavy GPU batches on Google Colab T4/A100.
+                <strong className="text-zinc-900">3. SAM 3.1 CUDA / Vision Gate:</strong> Strictly
+                requires your Colab SAM 3.1 CUDA worker or Gemini Vision object detection to verify
+                object presence and bounding boxes.
               </p>
               <p>
-                <strong className="text-zinc-900">4. Loop & RustFS Upload:</strong> Iterates search strategies until your target dataset count is reached, streaming images and YOLO/COCO labels directly to RustFS S3 storage.
+                <strong className="text-zinc-900">4. Structured RustFS Storage:</strong> Streams
+                images and YOLO/COCO annotations into versioned project paths (`projects/&lt;slug&gt;/&lt;version&gt;/`).
               </p>
             </div>
           </div>

@@ -18,6 +18,7 @@ import {
   generateColabPythonScript,
 } from './src/server/colabTemplate.ts';
 import {
+  deleteObjectsFromRustfs,
   RustfsConnection,
   testRustfsConnection,
   uploadDatasetArtifactToRustfs,
@@ -178,14 +179,23 @@ async function startServer() {
 
   app.post('/api/pipelines', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const name = String(req.body?.name || 'Untitled Pipeline').slice(0, 120);
+      const name = String(req.body?.name || 'Untitled Project').slice(0, 120);
       const targetClass = String(req.body?.targetClass || 'object').slice(0, 80);
       const targetCount = Math.min(10000, Math.max(1, Number(req.body?.targetCount || 500)));
+      const activeVersion = String(req.body?.activeVersion || 'v1')
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '')
+        .slice(0, 24) || 'v1';
+      const versionsJson = Array.isArray(req.body?.versionsJson)
+        ? (req.body.versionsJson as string[]).filter((v) => typeof v === 'string' && v.trim())
+        : undefined;
       const saved = await repo.savePipeline(req.user!.id, {
         id: req.body?.id ? Number(req.body.id) : undefined,
         name,
         targetClass,
         targetCount,
+        activeVersion,
+        versionsJson,
         nodesJson: req.body?.nodesJson || [],
         edgesJson: req.body?.edgesJson || [],
         strategyConfigJson: req.body?.strategyConfigJson || {},
@@ -194,7 +204,69 @@ async function startServer() {
       res.json({ pipeline: saved });
     } catch (err) {
       console.error('Save pipeline failed:', err);
-      res.status(500).json({ error: 'Could not save pipeline.' });
+      res.status(500).json({ error: 'Could not save project.' });
+    }
+  });
+
+  app.post('/api/pipelines/:id/versions', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const pipelineId = Number(req.params.id);
+      const version = String(req.body?.version || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '')
+        .slice(0, 24);
+      if (!pipelineId || !version) {
+        res.status(400).json({ error: 'Valid project ID and version name are required.' });
+        return;
+      }
+      const updated = await repo.setPipelineVersion(req.user!.id, pipelineId, version, true);
+      if (!updated) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      res.json({ pipeline: updated });
+    } catch (err) {
+      console.error('Switch/create project version error:', err);
+      res.status(500).json({ error: 'Failed to update project version.' });
+    }
+  });
+
+  app.delete('/api/pipelines/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const pipelineId = Number(req.params.id);
+      const proj = await repo.getPipeline(req.user!.id, pipelineId);
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      const { deleted, objectKeys } = await repo.deletePipeline(req.user!.id, pipelineId);
+      let rustfsCleaned = 0;
+      if (deleted && objectKeys.length > 0) {
+        const rustfsConn = await resolveRustfsConnection(req.user!.id, proj.rustfsConfigId, {
+          searchQuery: '',
+          targetClass: proj.targetClass,
+          targetCount: proj.targetCount,
+          batchSize: 1,
+          maxIterations: 1,
+          resizeWidth: 640,
+          resizeHeight: 640,
+          cropMode: 'letterbox',
+          blurThreshold: 110,
+          samModel: 'sam3.1_hiera_large',
+          samConfidenceThreshold: 0.82,
+          minAreaRatio: 0.08,
+          maxAreaRatio: 0.88,
+          strategyMode: 'multi_angle_industrial',
+        });
+        if (rustfsConn) {
+          const s3Res = await deleteObjectsFromRustfs(rustfsConn, objectKeys);
+          rustfsCleaned = s3Res.deletedCount;
+        }
+      }
+      res.json({ deleted, rustfsCleaned });
+    } catch (err) {
+      console.error('Delete pipeline failed:', err);
+      res.status(500).json({ error: 'Failed to delete project.' });
     }
   });
 
@@ -515,6 +587,7 @@ async function startServer() {
     options: {
       userId: number;
       pipelineId: number;
+      datasetVersion: string;
       rustfsConn: RustfsConnection | null;
     }
   ) {
@@ -534,6 +607,7 @@ async function startServer() {
 
     const run = await repo.createScrapeRun(options.userId, {
       pipelineId: options.pipelineId,
+      datasetVersion: options.datasetVersion,
       searchQuery: params.searchQuery,
       targetCount: params.targetCount,
       cudaDevice:
@@ -616,16 +690,41 @@ async function startServer() {
         );
       }
 
+      // Validate crawl mode inputs
+      const crawlMode = params.crawlMode || 'multi_source_web';
+      if (crawlMode === 'local_folder_colab') {
+        throw new Error(
+          `Crawl mode is set to "Local Folder (Colab)". Web server cannot access your local/Google Drive directory "${params.localFolderPath || '/content/raw_images'}". Export the Colab CUDA script and run it in Google Colab, or switch Crawl Source to Web Search / Seed URLs.`
+        );
+      }
+      if (crawlMode === 'seed_urls' && !params.seedUrlsText?.trim()) {
+        throw new Error(
+          'Crawl mode is set to "Seed URLs / Directory Index", but no URLs are configured in the Image Search node.'
+        );
+      }
+
+      pushLog(
+        `Project dataset version: ${options.datasetVersion} | Crawl source: ${crawlMode}`
+      );
+
       for (let iter = 0; iter < maxLoopIterations; iter++) {
         if (passedSamCount >= previewCap) break;
         iterations = iter + 1;
 
         sendEvent('stage', { stage: 'search', iteration: iterations });
-        pushLog(`Loop ${iterations}: Querying image sources for "${params.searchQuery}"...`);
+        pushLog(
+          crawlMode === 'seed_urls'
+            ? `Loop ${iterations}: Crawling configured Seed URLs / folder index...`
+            : `Loop ${iterations}: Querying image sources (${crawlMode}) for "${params.searchQuery}"...`
+        );
         const candidates = await searchImagesBatch(
           params.searchQuery,
           iter,
-          params.strategyMode
+          params.strategyMode,
+          {
+            crawlMode,
+            seedUrlsText: params.seedUrlsText,
+          }
         );
         searchedCount += candidates.length;
         sendEvent('metrics', {
@@ -775,20 +874,24 @@ async function startServer() {
             previewUrl: evaluated.previewUrl,
           };
 
-          await repo.insertDatasetItems([
+          const insertedItems = await repo.insertDatasetItems([
             {
               runId,
               pipelineId: options.pipelineId,
               userId: options.userId,
+              datasetVersion: options.datasetVersion,
               ...itemPayload,
             },
           ]);
 
           sendEvent('item', {
-            id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            id: insertedItems[0]?.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            pipelineId: options.pipelineId,
+            runId,
+            datasetVersion: options.datasetVersion,
             ...itemPayload,
             verifierMode: evaluated.verifierMode,
-            createdAt: new Date().toISOString(),
+            createdAt: insertedItems[0]?.createdAt ?? new Date().toISOString(),
           });
 
           sendEvent('metrics', {
@@ -894,11 +997,16 @@ async function startServer() {
       return;
     }
 
+    const datasetVersion = String(req.body?.datasetVersion || 'v1')
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, '') || 'v1';
+
     const savedPipeline = await repo.savePipeline(req.user!.id, {
       id: req.body?.pipelineId ? Number(req.body.pipelineId) : undefined,
       name: String(req.body?.pipelineName || `${params.targetClass} Dataset Flow`),
       targetClass: params.targetClass,
       targetCount: params.targetCount,
+      activeVersion: datasetVersion,
       nodesJson: req.body?.nodesJson || [],
       edgesJson: req.body?.edgesJson || [],
       strategyConfigJson: params,
@@ -914,13 +1022,15 @@ async function startServer() {
     await streamPipelineExecution(res, params, graphCheck.stageFlags, {
       userId: req.user!.id,
       pipelineId: savedPipeline.id,
+      datasetVersion,
       rustfsConn,
     });
   });
 
   app.get('/api/runs', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const runs = await repo.listScrapeRuns(req.user!.id);
+      const pipelineId = req.query.pipelineId ? Number(req.query.pipelineId) : undefined;
+      const runs = await repo.listScrapeRuns(req.user!.id, pipelineId);
       res.json({ runs });
     } catch {
       res.status(500).json({ error: 'Failed to load run history.' });
@@ -929,11 +1039,128 @@ async function startServer() {
 
   app.get('/api/dataset-items', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const pipelineId = req.query.pipelineId ? Number(req.query.pipelineId) : undefined;
       const runId = req.query.runId ? Number(req.query.runId) : undefined;
-      const items = await repo.listDatasetItems(req.user!.id, runId);
+      const datasetVersion =
+        typeof req.query.version === 'string' && req.query.version !== 'all'
+          ? req.query.version
+          : undefined;
+      const items = await repo.listDatasetItems(req.user!.id, {
+        pipelineId,
+        runId,
+        datasetVersion,
+      });
       res.json({ items });
     } catch {
       res.status(500).json({ error: 'Failed to load dataset items.' });
+    }
+  });
+
+  app.delete('/api/dataset-items/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const itemId = Number(req.params.id);
+      const pipelineId = Number(req.query.pipelineId || req.body?.pipelineId);
+      if (!itemId || !pipelineId) {
+        res.status(400).json({ error: 'itemId and pipelineId are required.' });
+        return;
+      }
+      const { deletedCount, objectKeys } = await repo.deleteDatasetItems(req.user!.id, {
+        pipelineId,
+        itemId,
+      });
+      let rustfsCleaned = 0;
+      if (deletedCount > 0 && objectKeys.length > 0) {
+        const proj = await repo.getPipeline(req.user!.id, pipelineId);
+        const rustfsConn = await resolveRustfsConnection(req.user!.id, proj?.rustfsConfigId, {
+          searchQuery: '',
+          targetClass: proj?.targetClass || '',
+          targetCount: proj?.targetCount || 1,
+          batchSize: 1,
+          maxIterations: 1,
+          resizeWidth: 640,
+          resizeHeight: 640,
+          cropMode: 'letterbox',
+          blurThreshold: 110,
+          samModel: 'sam3.1_hiera_large',
+          samConfidenceThreshold: 0.82,
+          minAreaRatio: 0.08,
+          maxAreaRatio: 0.88,
+          strategyMode: 'multi_angle_industrial',
+        });
+        if (rustfsConn) {
+          const s3Res = await deleteObjectsFromRustfs(rustfsConn, objectKeys);
+          rustfsCleaned = s3Res.deletedCount;
+        }
+      }
+      res.json({ deletedCount, rustfsCleaned });
+    } catch (err) {
+      console.error('Delete dataset item failed:', err);
+      res.status(500).json({ error: 'Failed to delete dataset item.' });
+    }
+  });
+
+  app.post('/api/dataset-items/bulk-delete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const pipelineId = Number(req.body?.pipelineId);
+      const mode = String(req.body?.mode || '');
+      const qualityStatus =
+        req.body?.qualityStatus === 'passed' || req.body?.qualityStatus === 'rejected'
+          ? (req.body.qualityStatus as 'passed' | 'rejected')
+          : undefined;
+      const datasetVersion =
+        typeof req.body?.datasetVersion === 'string' && req.body.datasetVersion.trim()
+          ? req.body.datasetVersion.trim()
+          : undefined;
+
+      if (!pipelineId || !['status', 'version', 'all'].includes(mode)) {
+        res.status(400).json({ error: 'pipelineId and valid deletion mode are required.' });
+        return;
+      }
+      if (mode === 'status' && !qualityStatus) {
+        res.status(400).json({ error: 'qualityStatus (passed/rejected) is required for status deletion.' });
+        return;
+      }
+      if (mode === 'version' && !datasetVersion) {
+        res.status(400).json({ error: 'datasetVersion is required for version deletion.' });
+        return;
+      }
+
+      const { deletedCount, objectKeys } = await repo.deleteDatasetItems(req.user!.id, {
+        pipelineId,
+        qualityStatus: mode === 'status' ? qualityStatus : undefined,
+        datasetVersion: mode === 'all' ? undefined : datasetVersion,
+        all: mode === 'all',
+      });
+
+      let rustfsCleaned = 0;
+      if (deletedCount > 0 && objectKeys.length > 0) {
+        const proj = await repo.getPipeline(req.user!.id, pipelineId);
+        const rustfsConn = await resolveRustfsConnection(req.user!.id, proj?.rustfsConfigId, {
+          searchQuery: '',
+          targetClass: proj?.targetClass || '',
+          targetCount: proj?.targetCount || 1,
+          batchSize: 1,
+          maxIterations: 1,
+          resizeWidth: 640,
+          resizeHeight: 640,
+          cropMode: 'letterbox',
+          blurThreshold: 110,
+          samModel: 'sam3.1_hiera_large',
+          samConfidenceThreshold: 0.82,
+          minAreaRatio: 0.08,
+          maxAreaRatio: 0.88,
+          strategyMode: 'multi_angle_industrial',
+        });
+        if (rustfsConn) {
+          const s3Res = await deleteObjectsFromRustfs(rustfsConn, objectKeys);
+          rustfsCleaned = s3Res.deletedCount;
+        }
+      }
+
+      res.json({ deletedCount, rustfsCleaned });
+    } catch (err) {
+      console.error('Bulk delete dataset items failed:', err);
+      res.status(500).json({ error: 'Failed to bulk delete dataset items.' });
     }
   });
 

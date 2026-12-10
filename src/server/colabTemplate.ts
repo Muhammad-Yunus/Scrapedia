@@ -1,7 +1,10 @@
 export interface ColabExportParams {
   pipelineName: string;
+  crawlMode?: string;
   searchQuery: string;
   targetClass: string;
+  seedUrlsText?: string;
+  localFolderPath?: string;
   targetCount: number;
   resizeWidth: number;
   resizeHeight: number;
@@ -49,8 +52,11 @@ from botocore.client import Config
 # 1. Pipeline Configuration (Synced from Scrapedia UI)
 # ==========================================
 CONFIG = {
+    "crawl_mode": ${JSON.stringify(params.crawlMode || 'multi_source_web')},
     "search_query": ${JSON.stringify(params.searchQuery)},
     "target_class": ${JSON.stringify(params.targetClass)},
+    "seed_urls": ${JSON.stringify((params.seedUrlsText || '').split(/[\n,\s]+/).map((s) => s.trim()).filter(Boolean))},
+    "local_folder_path": ${JSON.stringify(params.localFolderPath || '/content/raw_images')},
     "target_count": ${params.targetCount},
     "max_iterations": ${params.maxIterations},
     "strategy_mode": ${JSON.stringify(params.strategyMode)},
@@ -291,25 +297,48 @@ def run_scrapedia_loop():
     for iteration in range(CONFIG["max_iterations"]):
         if verified_count >= CONFIG["target_count"]:
             break
-        q = query_variants[iteration % len(query_variants)]
-        offset = (iteration // len(query_variants)) * 50
-        print(f"\\n[Loop {iteration + 1}/{CONFIG['max_iterations']}] Searching: '{q}' (offset={offset}) | Progress: {verified_count}/{CONFIG['target_count']}")
-        urls = search_wikimedia_images(q, offset=offset, limit=50)
 
-        for img_url in urls:
+        sources = []
+        if CONFIG["crawl_mode"] == "local_folder_colab":
+            if iteration > 0:
+                break
+            root_dir = CONFIG["local_folder_path"]
+            print(f"\\n[Local Folder Mode] Scanning '{root_dir}' recursively...")
+            for dirpath, _, filenames in os.walk(root_dir):
+                for fn in filenames:
+                    if fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        sources.append(("file", os.path.join(dirpath, fn)))
+        elif CONFIG["crawl_mode"] == "seed_urls":
+            if iteration > 0:
+                break
+            print(f"\\n[Seed URLs Mode] Fetching {len(CONFIG['seed_urls'])} configured URLs...")
+            sources = [("url", u) for u in CONFIG["seed_urls"]]
+        else:
+            q = query_variants[iteration % len(query_variants)]
+            offset = (iteration // len(query_variants)) * 50
+            print(f"\\n[Loop {iteration + 1}/{CONFIG['max_iterations']}] Searching: '{q}' (offset={offset}) | Progress: {verified_count}/{CONFIG['target_count']}")
+            sources = [("url", u) for u in search_wikimedia_images(q, offset=offset, limit=50)]
+
+        for src_type, src_val in sources:
             if verified_count >= CONFIG["target_count"]:
                 break
             try:
-                r = requests.get(img_url, timeout=10, headers={"User-Agent": "Scrapedia-Colab/1.0"})
-                if r.status_code != 200:
-                    continue
-                img, blur_score, err = opencv_decode_and_blur_check(r.content)
+                if src_type == "file":
+                    with open(src_val, "rb") as f:
+                        raw_bytes = f.read()
+                else:
+                    r = requests.get(src_val, timeout=10, headers={"User-Agent": "Scrapedia-Colab/1.0"})
+                    if r.status_code != 200:
+                        continue
+                    raw_bytes = r.content
+                img, blur_score, err = opencv_decode_and_blur_check(raw_bytes)
                 if err is not None:
                     continue
                 dhash = compute_dhash(img)
                 if dhash in seen_hashes:
                     continue
                 seen_hashes.add(dhash)
+                img_url = src_val
 
                 ok, sam_score, area_ratio, bbox, reject_reason = verify_with_sam31_cuda(predictor, img, CONFIG["target_class"])
                 if not ok or bbox is None:

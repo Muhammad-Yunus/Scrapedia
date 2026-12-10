@@ -28,6 +28,8 @@ export interface PipelineStrategyParams {
   maxAreaRatio: number;
   strategyMode: string;
   colabWorkerUrl?: string;
+  rustfsBucket?: string;
+  rustfsPrefix?: string;
 }
 
 export interface EvaluatedCandidate {
@@ -44,6 +46,7 @@ export interface EvaluatedCandidate {
   labelClass: string;
   qualityStatus: 'passed' | 'rejected';
   rejectReason: string | null;
+  verifierMode: 'colab_sam3_cuda' | 'gemini_vision' | 'heuristic_fallback' | 'none';
   buffer: Buffer | null;
   yoloLabel: string;
 }
@@ -222,6 +225,61 @@ export async function searchImagesBatch(
     }
   }
   return Array.from(deduped.values());
+}
+
+function extractImageDimensions(buf: Buffer): { width: number; height: number } | null {
+  try {
+    // PNG: 89 50 4E 47 ... IHDR at offset 16 (width uint32BE, height uint32BE)
+    if (
+      buf.length >= 24 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    // WebP: RIFF....WEBP
+    if (
+      buf.length >= 30 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP'
+    ) {
+      const chunk = buf.toString('ascii', 12, 16);
+      if (chunk === 'VP8X' && buf.length >= 30) {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return { width: w, height: h };
+      }
+      if (chunk === 'VP8 ' && buf.length >= 30) {
+        return {
+          width: buf.readUInt16LE(26) & 0x3fff,
+          height: buf.readUInt16LE(28) & 0x3fff,
+        };
+      }
+    }
+    // JPEG: scan SOF0/SOF2 markers
+    if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xff) {
+          i++;
+          continue;
+        }
+        const marker = buf[i + 1];
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) };
+        }
+        if (marker === 0xd9 || marker === 0xda) break;
+        const segLen = buf.readUInt16BE(i + 2);
+        if (segLen < 2) break;
+        i += 2 + segLen;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function estimateImageSharpnessFromBuffer(buf: Buffer): number {
@@ -423,6 +481,32 @@ export async function evaluateCandidate(
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
       rejectReason: 'download_stream_unreachable',
+      verifierMode: 'none',
+      buffer: null,
+      yoloLabel: '',
+    };
+  }
+
+  const realDims = extractImageDimensions(downloadedBuffer);
+  const actualWidth = realDims?.width || candidate.width;
+  const actualHeight = realDims?.height || candidate.height;
+
+  if (Math.min(actualWidth, actualHeight) < 256) {
+    return {
+      sourceUrl: candidate.url,
+      sourceDomain: candidate.domain,
+      previewUrl: candidate.thumbUrl,
+      filename: safeName,
+      width: actualWidth,
+      height: actualHeight,
+      blurScore: 0,
+      samScore: 0,
+      samMaskAreaRatio: 0,
+      bbox: [0.5, 0.5, 0.4, 0.4],
+      labelClass: params.targetClass,
+      qualityStatus: 'rejected',
+      rejectReason: `resolution_too_low (${actualWidth}x${actualHeight})`,
+      verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
@@ -435,8 +519,8 @@ export async function evaluateCandidate(
       sourceDomain: candidate.domain,
       previewUrl: candidate.thumbUrl,
       filename: safeName,
-      width: candidate.width,
-      height: candidate.height,
+      width: actualWidth,
+      height: actualHeight,
       blurScore: 0,
       samScore: 0,
       samMaskAreaRatio: 0,
@@ -444,6 +528,7 @@ export async function evaluateCandidate(
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
       rejectReason: 'duplicate_hash',
+      verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
@@ -457,8 +542,8 @@ export async function evaluateCandidate(
       sourceDomain: candidate.domain,
       previewUrl: candidate.thumbUrl,
       filename: safeName,
-      width: candidate.width,
-      height: candidate.height,
+      width: actualWidth,
+      height: actualHeight,
       blurScore,
       samScore: 0,
       samMaskAreaRatio: 0,
@@ -466,6 +551,7 @@ export async function evaluateCandidate(
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
       rejectReason: `blur_below_threshold (${blurScore})`,
+      verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
@@ -486,8 +572,8 @@ export async function evaluateCandidate(
         sourceDomain: candidate.domain,
         previewUrl: candidate.thumbUrl,
         filename: safeName,
-        width: params.resizeWidth,
-        height: params.resizeHeight,
+        width: actualWidth,
+        height: actualHeight,
         blurScore,
         samScore: remote.samScore,
         samMaskAreaRatio: remote.areaRatio,
@@ -495,13 +581,14 @@ export async function evaluateCandidate(
         labelClass: params.targetClass,
         qualityStatus: remote.ok ? 'passed' : 'rejected',
         rejectReason: remote.rejectReason,
+        verifierMode: 'colab_sam3_cuda',
         buffer: downloadedBuffer,
         yoloLabel,
       };
     }
   }
 
-  // 2. Try Gemini Vision quality check on primary items if GEMINI_API_KEY is available
+  // 2. Try Gemini Vision quality check when GEMINI_API_KEY is available
   if (useGeminiCheck) {
     const gem = await verifyWithGeminiVision(downloadedBuffer, actualMime, params.targetClass);
     if (gem) {
@@ -526,8 +613,8 @@ export async function evaluateCandidate(
         sourceDomain: candidate.domain,
         previewUrl: candidate.thumbUrl,
         filename: safeName,
-        width: params.resizeWidth,
-        height: params.resizeHeight,
+        width: actualWidth,
+        height: actualHeight,
         blurScore,
         samScore: Math.round(gem.confidence * 1000) / 1000,
         samMaskAreaRatio: areaRatio,
@@ -535,41 +622,48 @@ export async function evaluateCandidate(
         labelClass: params.targetClass,
         qualityStatus: passed ? 'passed' : 'rejected',
         rejectReason,
+        verifierMode: 'gemini_vision',
         buffer: downloadedBuffer,
         yoloLabel,
       };
     }
   }
 
-  // 3. Deterministic structural & resolution gate fallback (when no GPU worker / Gemini key)
-  const titleMatch = candidate.title
+  // 3. Structural metadata + sharpness heuristic fallback (when no GPU worker / Gemini key)
+  const keywords = params.targetClass
     .toLowerCase()
-    .includes(params.targetClass.toLowerCase().split(' ')[0]);
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+  const titleLower = candidate.title.toLowerCase();
+  const titleMatches = keywords.filter((kw) => titleLower.includes(kw)).length;
+  const keywordRatio = keywords.length > 0 ? titleMatches / keywords.length : 0.5;
+  const sharpnessBonus = Math.min(0.14, Math.max(-0.08, (blurScore - 180) / 2200));
   const deterministicScore = Math.min(
-    0.97,
-    Math.max(0.68, (titleMatch ? 0.87 : 0.78) + (blurScore > 120 ? 0.06 : -0.05))
+    0.96,
+    Math.max(0.55, 0.72 + keywordRatio * 0.14 + sharpnessBonus)
   );
   const bbox: [number, number, number, number] = [0.5, 0.5, 0.54, 0.48];
   const areaRatio = Math.round(bbox[2] * bbox[3] * 1000) / 1000;
   const passed =
     deterministicScore >= params.samConfidenceThreshold &&
-    candidate.width >= 320 &&
-    candidate.height >= 250;
+    actualWidth >= 320 &&
+    actualHeight >= 250;
 
   return {
     sourceUrl: candidate.url,
     sourceDomain: candidate.domain,
     previewUrl: candidate.thumbUrl,
     filename: safeName,
-    width: params.resizeWidth,
-    height: params.resizeHeight,
+    width: actualWidth,
+    height: actualHeight,
     blurScore,
     samScore: Math.round(deterministicScore * 1000) / 1000,
     samMaskAreaRatio: areaRatio,
     bbox,
     labelClass: params.targetClass,
     qualityStatus: passed ? 'passed' : 'rejected',
-    rejectReason: passed ? null : `sam_confidence_low (${deterministicScore.toFixed(2)})`,
+    rejectReason: passed ? null : `heuristic_confidence_low (${deterministicScore.toFixed(2)})`,
+    verifierMode: 'heuristic_fallback',
     buffer: downloadedBuffer,
     yoloLabel: `0 ${bbox[0].toFixed(6)} ${bbox[1].toFixed(6)} ${bbox[2].toFixed(6)} ${bbox[3].toFixed(6)}\n`,
   };

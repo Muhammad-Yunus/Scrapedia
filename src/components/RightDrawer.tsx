@@ -27,6 +27,8 @@ interface RightDrawerProps {
   onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
   targetClass: string;
+  rustfsConnectionStatus?: { connected: boolean; label: string };
+  onOpenRustfsModal?: () => void;
 }
 
 export const RightDrawer: React.FC<RightDrawerProps> = ({
@@ -39,6 +41,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   onUpdateEdge,
   onDeleteEdge,
   targetClass,
+  rustfsConnectionStatus,
+  onOpenRustfsModal,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -526,7 +530,8 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={selectedNode.config.rustfsBucket || 'scrapedia-datasets'}
+                      placeholder="scrapedia-datasets"
+                      value={selectedNode.config.rustfsBucket ?? ''}
                       onChange={(e) =>
                         onUpdateNodeConfig(selectedNode.id, { rustfsBucket: e.target.value })
                       }
@@ -539,12 +544,39 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={selectedNode.config.rustfsPrefix || 'datasets/'}
+                      placeholder="datasets/"
+                      value={selectedNode.config.rustfsPrefix ?? ''}
                       onChange={(e) =>
                         onUpdateNodeConfig(selectedNode.id, { rustfsPrefix: e.target.value })
                       }
                       className="w-full bg-white rounded-xl px-3 py-2 text-[13px] border border-black/[0.06]"
                     />
+                  </div>
+                  <div
+                    className={`rounded-xl p-3 border text-[11.5px] space-y-2 ${
+                      rustfsConnectionStatus?.connected
+                        ? 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50/90 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      {rustfsConnectionStatus?.connected
+                        ? 'RustFS Target Active'
+                        : 'RustFS Credentials Not Set'}
+                    </div>
+                    <div className="text-[11px] opacity-90 break-all">
+                      {rustfsConnectionStatus?.label ||
+                        'Configure Endpoint, Access Key, and Secret Key to upload objects to RustFS.'}
+                    </div>
+                    {onOpenRustfsModal && (
+                      <button
+                        type="button"
+                        onClick={onOpenRustfsModal}
+                        className="w-full py-1.5 px-3 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 transition-colors cursor-pointer"
+                      >
+                        Configure RustFS Endpoint &amp; Keys
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

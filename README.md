@@ -152,8 +152,12 @@ cp .env.example .env
 
 Key variables in `.env`:
 ```env
-# PostgreSQL (Drizzle ORM)
-DATABASE_URL="postgresql://postgres:postgres@localhost:5432/scrapedia"
+# PostgreSQL (Drizzle ORM — dedicated `scrapedia` schema)
+PGHOST="localhost"
+PGPORT="5432"
+PGUSER="postgres"
+PGPASSWORD="your_postgres_password"
+PGDATABASE="scrapedia"
 
 # Auth & Credential Encryption
 SESSION_SECRET="replace-with-long-random-hex-secret"
@@ -167,7 +171,9 @@ RUSTFS_ENDPOINT="http://localhost:9000"
 RUSTFS_BUCKET="scrapedia-datasets"
 ```
 
-### 3. Install Dependencies & Push Database Schema
+### 3. Install Dependencies & Push `scrapedia` Database Schema
+All relational tables (`users`, `rustfs_configs`, `pipelines`, `scrape_runs`, `dataset_items`) live inside the dedicated `scrapedia` PostgreSQL schema:
+
 ```bash
 npm install
 npm run db:push

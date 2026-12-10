@@ -10,6 +10,20 @@ export interface RustfsConnection {
   prefix: string;
 }
 
+function formatS3Error(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'Unknown RustFS S3 error';
+  const e = err as {
+    name?: string;
+    Code?: string;
+    message?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const code = e.Code || e.name || 'S3Error';
+  const status = e.$metadata?.httpStatusCode ? ` (HTTP ${e.$metadata.httpStatusCode})` : '';
+  const msg = e.message || '';
+  return `${code}${status}${msg ? `: ${msg}` : ''}`;
+}
+
 export function createRustfsClient(conn: RustfsConnection): S3Client {
   const validEndpoint = validateServiceEndpointUrl(conn.endpoint);
   return new S3Client({
@@ -32,8 +46,7 @@ export async function testRustfsConnection(conn: RustfsConnection): Promise<{
     await client.send(new HeadBucketCommand({ Bucket: conn.bucket }));
     return { ok: true, message: `Connected to RustFS bucket "${conn.bucket}".` };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Unable to reach RustFS endpoint';
-    return { ok: false, message: msg };
+    return { ok: false, message: formatS3Error(err) };
   }
 }
 
@@ -57,7 +70,6 @@ export async function uploadDatasetArtifactToRustfs(
     );
     return { uploaded: true, objectKey };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'RustFS upload failed';
-    return { uploaded: false, objectKey, error: msg };
+    return { uploaded: false, objectKey, error: formatS3Error(err) };
   }
 }

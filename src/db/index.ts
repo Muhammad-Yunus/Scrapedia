@@ -7,7 +7,7 @@ declare global {
 }
 
 export function isPostgresConfigured(): boolean {
-  return Boolean(process.env.DATABASE_URL || process.env.PGHOST);
+  return Boolean(process.env.PGHOST);
 }
 
 export function getPgPool(): Pool | null {
@@ -16,23 +16,16 @@ export function getPgPool(): Pool | null {
   }
 
   if (!global._scrapediaPgPool) {
-    const config = process.env.DATABASE_URL
-      ? {
-          connectionString: process.env.DATABASE_URL,
-          max: 10,
-          connectionTimeoutMillis: 10000,
-        }
-      : {
-          host: process.env.PGHOST,
-          port: Number(process.env.PGPORT || 5432),
-          user: process.env.PGUSER || 'postgres',
-          password: process.env.PGPASSWORD || '',
-          database: process.env.PGDATABASE || 'scrapedia',
-          max: 10,
-          connectionTimeoutMillis: 10000,
-        };
+    global._scrapediaPgPool = new Pool({
+      host: process.env.PGHOST,
+      port: Number(process.env.PGPORT || 5432),
+      user: process.env.PGUSER || 'postgres',
+      password: process.env.PGPASSWORD || '',
+      database: process.env.PGDATABASE || 'scrapedia',
+      max: 10,
+      connectionTimeoutMillis: 10000,
+    });
 
-    global._scrapediaPgPool = new Pool(config);
     global._scrapediaPgPool.on('error', (err) => {
       console.error('Unexpected PostgreSQL pool error:', err.message);
     });

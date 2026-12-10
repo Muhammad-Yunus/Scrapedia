@@ -40,28 +40,39 @@ async function startServer() {
   // ==========================================
   app.post('/api/auth/register', async (req, res) => {
     try {
+      const name = String(req.body?.name || '').trim();
       const username = String(req.body?.username || '').trim();
       const password = String(req.body?.password || '');
+      const confirmPassword = req.body?.confirmPassword;
 
-      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+      if (name.length < 2 || name.length > 80) {
+        res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+        return;
+      }
+      if (!/^[a-zA-Z0-9_.+@-]{3,64}$/.test(username)) {
         res.status(400).json({
-          error: 'Username must be 3-32 characters using letters, numbers, underscores, or dots.',
+          error:
+            'Username or email must be 3–64 characters using letters, numbers, @, dots, underscores, or hyphens.',
         });
         return;
       }
-      if (password.length < 6 || password.length > 128) {
-        res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      if (password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be at least 8 characters.' });
+        return;
+      }
+      if (confirmPassword !== undefined && password !== String(confirmPassword)) {
+        res.status(400).json({ error: 'Password and confirm password do not match.' });
         return;
       }
 
       const existing = await repo.findUserByUsername(username);
       if (existing) {
-        res.status(409).json({ error: 'Username is already registered.' });
+        res.status(409).json({ error: 'Username or email is already registered.' });
         return;
       }
 
       const passwordHash = hashPassword(password);
-      const user = await repo.createUser(username, passwordHash);
+      const user = await repo.createUser(username, passwordHash, name);
       const token = createSessionToken({
         uid: user.id,
         username: user.username,
@@ -70,11 +81,22 @@ async function startServer() {
 
       res.status(201).json({
         token,
-        user: { id: user.id, username: user.username, role: user.role },
+        user: {
+          id: user.id,
+          name: user.name || user.username,
+          username: user.username,
+          role: user.role,
+        },
       });
     } catch (err) {
       console.error('Register error:', err);
-      res.status(500).json({ error: 'Failed to create account.' });
+      const pgCode =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
+      if (pgCode === '23505') {
+        res.status(409).json({ error: 'Username or email is already registered.' });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to create account. Please try again.' });
     }
   });
 
@@ -102,7 +124,12 @@ async function startServer() {
 
       res.json({
         token,
-        user: { id: user.id, username: user.username, role: user.role },
+        user: {
+          id: user.id,
+          name: user.name || user.username,
+          username: user.username,
+          role: user.role,
+        },
       });
     } catch (err) {
       console.error('Login error:', err);
@@ -115,6 +142,23 @@ async function startServer() {
       user: req.user,
       storageBackend: isPostgresConfigured() ? 'postgresql-drizzle' : 'local-workspace-store',
     });
+  });
+
+  app.get('/api/health/db', async (_req, res) => {
+    try {
+      if (!isPostgresConfigured()) {
+        res.json({ ok: true, backend: 'local-workspace-store' });
+        return;
+      }
+      await repo.findUserById(0);
+      res.json({ ok: true, backend: 'postgresql-drizzle' });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        backend: 'postgresql-drizzle',
+        error: err instanceof Error ? err.message : 'Database connection error',
+      });
+    }
   });
 
   // ==========================================
@@ -237,6 +281,46 @@ async function startServer() {
     }
   });
 
+  app.get('/api/rustfs-configs/env-status', (_req, res) => {
+    const configured = Boolean(
+      process.env.RUSTFS_ENDPOINT &&
+        process.env.RUSTFS_ACCESS_KEY &&
+        process.env.RUSTFS_SECRET_KEY
+    );
+    res.json({
+      configured,
+      endpoint: configured ? process.env.RUSTFS_ENDPOINT || null : null,
+      bucket: process.env.RUSTFS_BUCKET || null,
+    });
+  });
+
+  app.post('/api/rustfs-configs/test-env', async (req, res) => {
+    const conn = await resolveRustfsConnection(null, null, {
+      searchQuery: '',
+      targetClass: '',
+      targetCount: 1,
+      batchSize: 1,
+      maxIterations: 1,
+      resizeWidth: 640,
+      resizeHeight: 640,
+      cropMode: 'letterbox',
+      blurThreshold: 110,
+      samModel: 'sam3.1_hiera_large',
+      samConfidenceThreshold: 0.82,
+      minAreaRatio: 0.08,
+      maxAreaRatio: 0.88,
+      strategyMode: 'multi_angle_industrial',
+      rustfsBucket: typeof req.body?.bucket === 'string' ? req.body.bucket : undefined,
+      rustfsPrefix: typeof req.body?.prefix === 'string' ? req.body.prefix : undefined,
+    });
+    if (!conn) {
+      res.status(400).json({ ok: false, message: 'No RustFS environment variables configured.' });
+      return;
+    }
+    const result = await testRustfsConnection(conn);
+    res.json(result);
+  });
+
   app.post('/api/rustfs-configs/test', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       let conn: RustfsConnection;
@@ -271,6 +355,52 @@ async function startServer() {
       res.status(400).json({ ok: false, message });
     }
   });
+
+  async function resolveRustfsConnection(
+    userId: number | null,
+    rustfsConfigId: number | null | undefined,
+    params: PipelineStrategyParams
+  ): Promise<RustfsConnection | null> {
+    const overrideBucket = params.rustfsBucket?.trim();
+    const overridePrefix = params.rustfsPrefix?.trim();
+
+    if (userId) {
+      let stored = rustfsConfigId
+        ? await repo.getRustfsConfig(userId, Number(rustfsConfigId))
+        : null;
+      if (!stored) {
+        const allConfigs = await repo.listRustfsConfigs(userId);
+        stored = allConfigs[0] ?? null;
+      }
+      if (stored) {
+        return {
+          endpoint: stored.endpoint,
+          region: stored.region,
+          bucket: overrideBucket || stored.bucket,
+          accessKey: stored.accessKey,
+          secretKey: decryptSecret(stored.secretKeyEncrypted),
+          prefix: overridePrefix || stored.prefix,
+        };
+      }
+    }
+
+    if (
+      process.env.RUSTFS_ENDPOINT &&
+      process.env.RUSTFS_ACCESS_KEY &&
+      process.env.RUSTFS_SECRET_KEY
+    ) {
+      return {
+        endpoint: process.env.RUSTFS_ENDPOINT,
+        region: process.env.RUSTFS_REGION || 'us-east-1',
+        bucket: overrideBucket || process.env.RUSTFS_BUCKET || 'scrapedia-datasets',
+        accessKey: process.env.RUSTFS_ACCESS_KEY,
+        secretKey: process.env.RUSTFS_SECRET_KEY,
+        prefix: overridePrefix || 'datasets/',
+      };
+    }
+
+    return null;
+  }
 
   // ==========================================
   // 4. Pipeline Execution Engine (SSE Streaming)
@@ -326,6 +456,34 @@ async function startServer() {
         `Starting Scrapedia pipeline for "${params.targetClass}" (batch target: ${previewCap} / dataset goal: ${params.targetCount})`
       );
 
+      if (params.colabWorkerUrl) {
+        pushLog(`Verifier: Remote Colab SAM 3.1 CUDA (${params.colabWorkerUrl})`);
+      } else if (process.env.GEMINI_API_KEY) {
+        pushLog(
+          'Verifier: Gemini Vision quality gate (preview fallback — export Colab notebook for native SAM 3.1 CUDA)'
+        );
+      } else {
+        pushLog(
+          'Verifier: Heuristic metadata & sharpness gate (no Colab worker or GEMINI_API_KEY configured)'
+        );
+      }
+
+      if (options.rustfsConn) {
+        const preflight = await testRustfsConnection(options.rustfsConn);
+        const cleanPref = options.rustfsConn.prefix.replace(/^\/+/, '');
+        if (preflight.ok) {
+          pushLog(
+            `RustFS connected -> s3://${options.rustfsConn.bucket}/${cleanPref} (${options.rustfsConn.endpoint})`
+          );
+        } else {
+          pushLog(`RustFS preflight failed: ${preflight.message}`);
+        }
+      } else {
+        pushLog(
+          'WARNING: No RustFS endpoint/credentials configured — running in preview staging mode (0 files uploaded to RustFS).'
+        );
+      }
+
       for (let iter = 0; iter < Math.min(params.maxIterations, 4); iter++) {
         if (passedSamCount >= previewCap) break;
         iterations = iter + 1;
@@ -350,7 +508,7 @@ async function startServer() {
         pushLog(`Found ${candidates.length} candidate URLs in loop ${iterations}.`);
 
         const batchSlice = candidates.slice(0, 12);
-        let geminiBudget = 4;
+        let geminiBudget = Math.min(previewCap, 16);
 
         for (const candidate of batchSlice) {
           if (passedSamCount >= previewCap) break;
@@ -370,6 +528,13 @@ async function startServer() {
 
           sendEvent('stage', { stage: 'quality_gate', iteration: iterations });
 
+          const modeTag =
+            evaluated.verifierMode === 'colab_sam3_cuda'
+              ? 'colab-cuda'
+              : evaluated.verifierMode === 'gemini_vision'
+                ? 'gemini'
+                : 'heuristic';
+
           let rustfsObjectKey: string | null = null;
           if (evaluated.qualityStatus === 'passed') {
             passedSamCount++;
@@ -382,25 +547,39 @@ async function startServer() {
                 evaluated.buffer,
                 'image/jpeg'
               );
-              await uploadDatasetArtifactToRustfs(
+              const lblUpload = await uploadDatasetArtifactToRustfs(
                 options.rustfsConn,
                 `labels/${evaluated.filename.replace(/\.jpg$/, '.txt')}`,
                 evaluated.yoloLabel,
                 'text/plain'
               );
-              rustfsObjectKey = imgUpload.objectKey;
-              if (imgUpload.uploaded) uploadedCount++;
-            } else {
-              rustfsObjectKey = `staged/${params.targetClass.toLowerCase().replace(/\s+/g, '_')}/${evaluated.filename}`;
-              uploadedCount++;
-            }
 
-            pushLog(
-              `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} | Blur=${evaluated.blurScore} -> ${rustfsObjectKey}`
-            );
+              if (imgUpload.uploaded) {
+                rustfsObjectKey = imgUpload.objectKey;
+                uploadedCount++;
+                const lblWarn = lblUpload.uploaded
+                  ? ''
+                  : ` (label upload failed: ${lblUpload.error || 'unknown error'})`;
+                pushLog(
+                  `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | UPLOADED -> s3://${options.rustfsConn.bucket}/${imgUpload.objectKey}${lblWarn}`
+                );
+              } else {
+                rustfsObjectKey = null;
+                pushLog(
+                  `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | RUSTFS UPLOAD FAILED (${imgUpload.error || 'unknown error'}) -> ${imgUpload.objectKey}`
+                );
+              }
+            } else {
+              rustfsObjectKey = null;
+              pushLog(
+                `PASS ${evaluated.filename} | SAM=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | STAGED LOCALLY (RustFS not connected)`
+              );
+            }
           } else {
             rejectedCount++;
-            pushLog(`REJECT ${evaluated.filename} | Reason: ${evaluated.rejectReason}`);
+            pushLog(
+              `REJECT ${evaluated.filename} [${modeTag}] | Reason: ${evaluated.rejectReason}`
+            );
           }
 
           const itemPayload = {
@@ -472,7 +651,7 @@ async function startServer() {
       }
 
       pushLog(
-        `Pipeline finished: ${passedSamCount} verified images, ${rejectedCount} rejected across ${iterations} loop(s).`
+        `Pipeline finished: ${passedSamCount} verified images, ${uploadedCount} uploaded to RustFS, ${rejectedCount} rejected across ${iterations} loop(s).`
       );
       sendEvent('done', {
         runId,
@@ -518,20 +697,11 @@ async function startServer() {
       rustfsConfigId: req.body?.rustfsConfigId ? Number(req.body.rustfsConfigId) : null,
     });
 
-    let rustfsConn: RustfsConnection | null = null;
-    if (req.body?.rustfsConfigId) {
-      const stored = await repo.getRustfsConfig(req.user!.id, Number(req.body.rustfsConfigId));
-      if (stored) {
-        rustfsConn = {
-          endpoint: stored.endpoint,
-          region: stored.region,
-          bucket: stored.bucket,
-          accessKey: stored.accessKey,
-          secretKey: decryptSecret(stored.secretKeyEncrypted),
-          prefix: stored.prefix,
-        };
-      }
-    }
+    const rustfsConn = await resolveRustfsConnection(
+      req.user!.id,
+      req.body?.rustfsConfigId ? Number(req.body.rustfsConfigId) : null,
+      params
+    );
 
     await streamPipelineExecution(res, params, {
       userId: req.user!.id,
@@ -540,17 +710,18 @@ async function startServer() {
     });
   });
 
-  // Preview-mode stateless run for unauthenticated workspace exploration (no DB or credentials used)
+  // Preview-mode stateless run for unauthenticated workspace exploration (uses .env RustFS credentials if configured)
   app.post('/api/pipeline/preview-execute', async (req, res) => {
     const params = req.body?.params as PipelineStrategyParams;
     if (!params?.searchQuery || !params?.targetClass) {
       res.status(400).json({ error: 'Search query and target class are required.' });
       return;
     }
+    const rustfsConn = await resolveRustfsConnection(null, null, params);
     await streamPipelineExecution(res, params, {
       userId: null,
       pipelineId: null,
-      rustfsConn: null,
+      rustfsConn,
     });
   });
 

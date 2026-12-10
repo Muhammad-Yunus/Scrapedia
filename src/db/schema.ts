@@ -4,21 +4,24 @@ import {
   doublePrecision,
   integer,
   jsonb,
-  pgTable,
+  pgSchema,
   serial,
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
 
-export const users = pgTable('users', {
+export const scrapediaSchema = pgSchema('scrapedia');
+
+export const users = scrapediaSchema.table('users', {
   id: serial('id').primaryKey(),
+  name: text('name').notNull().default(''),
   username: text('username').notNull().unique(),
   passwordHash: text('password_hash').notNull(),
   role: text('role').notNull().default('engineer'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-export const rustfsConfigs = pgTable('rustfs_configs', {
+export const rustfsConfigs = scrapediaSchema.table('rustfs_configs', {
   id: serial('id').primaryKey(),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
@@ -34,7 +37,7 @@ export const rustfsConfigs = pgTable('rustfs_configs', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-export const pipelines = pgTable('pipelines', {
+export const pipelines = scrapediaSchema.table('pipelines', {
   id: serial('id').primaryKey(),
   userId: integer('user_id')
     .references(() => users.id, { onDelete: 'cascade' })
@@ -52,7 +55,7 @@ export const pipelines = pgTable('pipelines', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-export const scrapeRuns = pgTable('scrape_runs', {
+export const scrapeRuns = scrapediaSchema.table('scrape_runs', {
   id: serial('id').primaryKey(),
   pipelineId: integer('pipeline_id')
     .references(() => pipelines.id, { onDelete: 'cascade' })
@@ -76,7 +79,7 @@ export const scrapeRuns = pgTable('scrape_runs', {
   completedAt: timestamp('completed_at'),
 });
 
-export const datasetItems = pgTable('dataset_items', {
+export const datasetItems = scrapediaSchema.table('dataset_items', {
   id: serial('id').primaryKey(),
   runId: integer('run_id')
     .references(() => scrapeRuns.id, { onDelete: 'cascade' })

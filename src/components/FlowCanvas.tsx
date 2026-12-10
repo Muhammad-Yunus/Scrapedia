@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crop,
   Download,
@@ -266,8 +266,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 }) => {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
 
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     type: 'node' | 'pan';
     nodeId?: string;
@@ -283,11 +285,75 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     return map;
   }, [nodes]);
 
+  const zoomAtPoint = (nextZoomRaw: number, clientX: number, clientY: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const clampedZoom = Math.min(2.2, Math.max(0.35, Math.round(nextZoomRaw * 100) / 100));
+    if (!rect) {
+      setZoom(clampedZoom);
+      return;
+    }
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    setZoom((prevZoom) => {
+      if (prevZoom === clampedZoom) return prevZoom;
+      const ratio = clampedZoom / prevZoom;
+      setPan((prevPan) => ({
+        x: localX - (localX - prevPan.x) * ratio,
+        y: localY - (localY - prevPan.y) * ratio,
+      }));
+      return clampedZoom;
+    });
+  };
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const onWheelNative = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.shiftKey) {
+        setPan((prev) => ({
+          x: prev.x - (e.deltaX || e.deltaY),
+          y: prev.y,
+        }));
+        return;
+      }
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      setZoom((prevZoom) => {
+        const clampedZoom = Math.min(2.2, Math.max(0.35, Math.round(prevZoom * factor * 100) / 100));
+        if (prevZoom === clampedZoom) return prevZoom;
+        const rect = el.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+        const ratio = clampedZoom / prevZoom;
+        setPan((prevPan) => ({
+          x: localX - (localX - prevPan.x) * ratio,
+          y: localY - (localY - prevPan.y) * ratio,
+        }));
+        return clampedZoom;
+      });
+    };
+    el.addEventListener('wheel', onWheelNative, { passive: false });
+    return () => el.removeEventListener('wheel', onWheelNative);
+  }, []);
+
   const handlePointerDownCanvas = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.target === e.currentTarget) {
+    // Allow left-click on empty canvas background or middle-mouse click anywhere to pan
+    const isMiddleButton = e.button === 1;
+    const isCanvasBg =
+      e.target === e.currentTarget ||
+      (e.target as HTMLElement).dataset?.canvasLayer === 'true';
+
+    if (isMiddleButton || isCanvasBg) {
+      if (isMiddleButton) e.preventDefault();
       onSelectNode(null);
       onSelectEdge(null);
       setQuickAddOpen(false);
+      setIsPanning(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture unavailable
+      }
       dragRef.current = {
         type: 'pan',
         startClientX: e.clientX,
@@ -313,8 +379,27 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.type === 'pan') {
+      setIsPanning(false);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+    }
     dragRef.current = null;
+  };
+
+  const handleZoomStep = (delta: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) {
+      setZoom((z) => Math.min(2.2, Math.max(0.35, Math.round((z + delta) * 100) / 100)));
+      return;
+    }
+    zoomAtPoint(zoom + delta, rect.left + rect.width / 2, rect.top + rect.height / 2);
   };
 
   const quickRailKinds: NodeKind[] = [
@@ -327,16 +412,28 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     'rustfs_upload',
   ];
 
+  const dotStep = Math.max(8, 20 * zoom);
+
   return (
     <div
-      className="flex-1 relative overflow-hidden scrapedia-dot-grid select-none"
+      ref={canvasRef}
+      className={`flex-1 relative overflow-hidden scrapedia-dot-grid select-none touch-none ${
+        isPanning ? 'cursor-grabbing' : 'cursor-grab'
+      }`}
+      style={{
+        backgroundPosition: `${pan.x}px ${pan.y}px`,
+        backgroundSize: `${dotStep}px ${dotStep}px`,
+      }}
       onPointerDown={handlePointerDownCanvas}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerLeave={handlePointerUp}
+      onPointerCancel={handlePointerUp}
     >
       {/* Left Floating Vertical Quick-Add Rail (matches reference image 1:1) */}
-      <div className="absolute top-4 left-4 z-20 flex flex-col gap-2.5">
+      <div
+        className="absolute top-4 left-4 z-20 flex flex-col gap-2.5"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <div className="relative">
           <button
             type="button"
@@ -388,13 +485,14 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
 
       {/* Transformed Canvas Layer (Edges + Nodes) */}
       <div
+        data-canvas-layer="true"
         className="absolute inset-0 origin-top-left pointer-events-none"
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
         }}
       >
-        {/* SVG Connectors */}
-        <svg className="overflow-visible absolute inset-0 w-full h-full pointer-events-auto">
+        {/* SVG Connectors (pointer-events-none on root so empty canvas pan works!) */}
+        <svg className="overflow-visible absolute inset-0 w-full h-full pointer-events-none">
           {edges.map((edge) => {
             const src = nodeMap.get(edge.source);
             const tgt = nodeMap.get(edge.target);
@@ -411,7 +509,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             const isSelected = selectedEdgeId === edge.id;
 
             return (
-              <g key={edge.id}>
+              <g key={edge.id} className="pointer-events-auto">
                 {/* Hit area */}
                 <path
                   d={d}
@@ -419,6 +517,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   stroke="transparent"
                   strokeWidth={16}
                   className="cursor-pointer"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectEdge(edge.id);
@@ -452,6 +551,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 <g
                   transform={`translate(${midX - 12}, ${midY - 12})`}
                   className="cursor-pointer"
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectEdge(edge.id);
@@ -492,6 +592,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 height: NODE_SIZE,
               }}
               onPointerDown={(e) => {
+                if (e.button === 1) return;
                 e.stopPropagation();
                 onSelectNode(node.id);
                 onSelectEdge(null);
@@ -556,7 +657,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       </div>
 
       {/* Bottom-Left: Run Once Pill (matches reference image 1:1) */}
-      <div className="absolute bottom-5 left-5 z-20 flex items-center gap-2">
+      <div
+        className="absolute bottom-5 left-5 z-20 flex items-center gap-2"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
           onClick={isRunning ? onStopPipeline : onRunPipeline}
@@ -576,7 +680,10 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       </div>
 
       {/* Bottom-Center: Floating Action Toolbar (matches reference image 1:1) */}
-      <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 bg-[#F4F5F6]/95 backdrop-blur-sm rounded-full px-2.5 py-1.5 shadow-[0_2px_12px_rgba(0,0,0,0.06)] border border-black/[0.04] flex items-center gap-1">
+      <div
+        className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 bg-[#F4F5F6]/95 backdrop-blur-sm rounded-full px-2.5 py-1.5 shadow-[0_2px_12px_rgba(0,0,0,0.06)] border border-black/[0.04] flex items-center gap-1"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
           title="Flow Presets & Templates"
@@ -640,19 +747,22 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       </div>
 
       {/* Bottom-Right: Zoom Out / Zoom In Buttons (matches reference image 1:1) */}
-      <div className="absolute bottom-5 right-5 z-20 flex items-center gap-2">
+      <div
+        className="absolute bottom-5 right-5 z-20 flex items-center gap-2"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
-          title="Zoom out"
-          onClick={() => setZoom((z) => Math.max(0.65, Math.round((z - 0.1) * 10) / 10))}
+          title={`Zoom out (${Math.round(zoom * 100)}%)`}
+          onClick={() => handleZoomStep(-0.12)}
           className="w-10 h-10 rounded-full bg-[#F4F5F6] hover:bg-white text-zinc-700 shadow-[0_2px_8px_rgba(0,0,0,0.05)] border border-black/[0.04] flex items-center justify-center transition-colors cursor-pointer"
         >
           <Minus className="w-4 h-4" strokeWidth={1.8} />
         </button>
         <button
           type="button"
-          title="Zoom in"
-          onClick={() => setZoom((z) => Math.min(1.4, Math.round((z + 0.1) * 10) / 10))}
+          title={`Zoom in (${Math.round(zoom * 100)}%)`}
+          onClick={() => handleZoomStep(0.12)}
           className="w-10 h-10 rounded-full bg-[#F4F5F6] hover:bg-white text-zinc-700 shadow-[0_2px_8px_rgba(0,0,0,0.05)] border border-black/[0.04] flex items-center justify-center transition-colors cursor-pointer"
         >
           <Plus className="w-4 h-4" strokeWidth={1.8} />

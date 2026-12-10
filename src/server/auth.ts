@@ -69,6 +69,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
 export interface AuthenticatedRequest extends Request {
   user?: {
     id: number;
+    name?: string;
     username: string;
     role: string;
   };
@@ -97,6 +98,7 @@ export async function requireAuth(
   }
   req.user = {
     id: user.id,
+    name: user.name || user.username,
     username: user.username,
     role: user.role,
   };

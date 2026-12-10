@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
-import { getDrizzleDb } from './index.ts';
+import { getDrizzleDb, getPgPool } from './index.ts';
 import {
   datasetItems,
   pipelines,
@@ -13,6 +13,7 @@ import {
 
 export interface UserRecord {
   id: number;
+  name?: string;
   username: string;
   passwordHash: string;
   role: string;
@@ -186,10 +187,110 @@ function writeLocalStore(data: LocalStoreData): void {
   fs.renameSync(tmpPath, STORE_PATH);
 }
 
+let schemaInitPromise: Promise<void> | null = null;
+async function ensurePostgresSchema(): Promise<void> {
+  const pool = getPgPool();
+  if (!pool) return;
+  if (!schemaInitPromise) {
+    schemaInitPromise = (async () => {
+      await pool.query(`
+        CREATE SCHEMA IF NOT EXISTS scrapedia;
+
+        CREATE TABLE IF NOT EXISTS scrapedia.users (
+          id serial PRIMARY KEY,
+          name text NOT NULL DEFAULT '',
+          username text NOT NULL UNIQUE,
+          password_hash text NOT NULL,
+          role text NOT NULL DEFAULT 'engineer',
+          created_at timestamp NOT NULL DEFAULT now()
+        );
+
+        ALTER TABLE scrapedia.users
+          ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT '';
+
+        CREATE TABLE IF NOT EXISTS scrapedia.rustfs_configs (
+          id serial PRIMARY KEY,
+          user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          name text NOT NULL,
+          endpoint text NOT NULL,
+          region text NOT NULL DEFAULT 'us-east-1',
+          bucket text NOT NULL,
+          access_key text NOT NULL,
+          secret_key_encrypted text NOT NULL,
+          prefix text NOT NULL DEFAULT 'datasets/',
+          use_ssl boolean NOT NULL DEFAULT true,
+          created_at timestamp NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS scrapedia.pipelines (
+          id serial PRIMARY KEY,
+          user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          name text NOT NULL,
+          target_class text NOT NULL,
+          target_count integer NOT NULL DEFAULT 500,
+          nodes_json jsonb NOT NULL,
+          edges_json jsonb NOT NULL,
+          strategy_config_json jsonb NOT NULL,
+          rustfs_config_id integer REFERENCES scrapedia.rustfs_configs(id) ON DELETE SET NULL,
+          created_at timestamp NOT NULL DEFAULT now(),
+          updated_at timestamp NOT NULL DEFAULT now()
+        );
+
+        CREATE TABLE IF NOT EXISTS scrapedia.scrape_runs (
+          id serial PRIMARY KEY,
+          pipeline_id integer NOT NULL REFERENCES scrapedia.pipelines(id) ON DELETE CASCADE,
+          user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          status text NOT NULL DEFAULT 'queued',
+          search_query text NOT NULL,
+          target_count integer NOT NULL,
+          searched_count integer NOT NULL DEFAULT 0,
+          downloaded_count integer NOT NULL DEFAULT 0,
+          preprocessed_count integer NOT NULL DEFAULT 0,
+          passed_sam_count integer NOT NULL DEFAULT 0,
+          uploaded_count integer NOT NULL DEFAULT 0,
+          rejected_count integer NOT NULL DEFAULT 0,
+          iterations integer NOT NULL DEFAULT 0,
+          cuda_device text NOT NULL DEFAULT 'colab-remote-cuda',
+          logs_json jsonb NOT NULL,
+          started_at timestamp NOT NULL DEFAULT now(),
+          completed_at timestamp
+        );
+
+        CREATE TABLE IF NOT EXISTS scrapedia.dataset_items (
+          id serial PRIMARY KEY,
+          run_id integer NOT NULL REFERENCES scrapedia.scrape_runs(id) ON DELETE CASCADE,
+          pipeline_id integer NOT NULL REFERENCES scrapedia.pipelines(id) ON DELETE CASCADE,
+          user_id integer NOT NULL REFERENCES scrapedia.users(id) ON DELETE CASCADE,
+          source_url text NOT NULL,
+          source_domain text NOT NULL,
+          filename text NOT NULL,
+          width integer NOT NULL,
+          height integer NOT NULL,
+          blur_score double precision NOT NULL,
+          sam_score double precision NOT NULL,
+          sam_mask_area_ratio double precision NOT NULL,
+          bbox_json jsonb NOT NULL,
+          label_class text NOT NULL,
+          quality_status text NOT NULL,
+          reject_reason text,
+          rustfs_object_key text,
+          preview_url text NOT NULL,
+          created_at timestamp NOT NULL DEFAULT now()
+        );
+      `);
+    })().catch((err) => {
+      schemaInitPromise = null;
+      throw err;
+    });
+  }
+  await schemaInitPromise;
+}
+
 export const repo = {
   async findUserByUsername(username: string): Promise<UserRecord | null> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db
         .select()
         .from(users)
@@ -208,6 +309,7 @@ export const repo = {
   async findUserById(id: number): Promise<UserRecord | null> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db.select().from(users).where(eq(users.id, id)).limit(1);
       if (!rows[0]) return null;
       return { ...rows[0], createdAt: rows[0].createdAt.toISOString() };
@@ -216,18 +318,20 @@ export const repo = {
     return store.users.find((u) => u.id === id) || null;
   },
 
-  async createUser(username: string, passwordHash: string): Promise<UserRecord> {
+  async createUser(username: string, passwordHash: string, name = ''): Promise<UserRecord> {
     const db = getDrizzleDb();
     if (db) {
+      await ensurePostgresSchema();
       const rows = await db
         .insert(users)
-        .values({ username, passwordHash, role: 'engineer' })
+        .values({ name, username, passwordHash, role: 'engineer' })
         .returning();
       return { ...rows[0], createdAt: rows[0].createdAt.toISOString() };
     }
     const store = readLocalStore();
     const record: UserRecord = {
       id: store.nextId.users++,
+      name,
       username,
       passwordHash,
       role: 'engineer',

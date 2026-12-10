@@ -11,7 +11,7 @@ import {
   Share2,
   X,
 } from 'lucide-react';
-import { AuthModal } from './components/AuthModal';
+import { AuthGatePage, AuthModal } from './components/AuthModal';
 import { ColabModal } from './components/ColabModal';
 import { DatasetGalleryModal } from './components/DatasetGalleryModal';
 import { FlowCanvas } from './components/FlowCanvas';
@@ -55,14 +55,32 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
-  // Auth state kept strictly in React memory (Bearer token)
-  const [authToken, setAuthToken] = useState<string | null>(null);
+  // Auth session state (verified against /api/auth/me on load)
+  const [authToken, setAuthToken] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('scrapedia_auth_token');
+    } catch {
+      return null;
+    }
+  });
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem('scrapedia_auth_token'));
+    } catch {
+      return false;
+    }
+  });
 
   // Saved DB items
   const [savedPipelines, setSavedPipelines] = useState<PipelineSummary[]>([]);
   const [rustfsConfigs, setRustfsConfigs] = useState<RustfsConfigSummary[]>([]);
   const [activeRustfsId, setActiveRustfsId] = useState<number | null>(null);
+  const [envRustfsStatus, setEnvRustfsStatus] = useState<{
+    configured: boolean;
+    endpoint: string | null;
+    bucket: string | null;
+  } | null>(null);
 
   // Execution state
   const [isRunning, setIsRunning] = useState(false);
@@ -120,10 +138,96 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (authToken) {
-      void refreshUserData(authToken);
+    let cancelled = false;
+    if (!authToken) {
+      setUser(null);
+      setAuthChecking(false);
+      return;
     }
+    setAuthChecking(true);
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { user?: AuthUser } | null) => {
+        if (cancelled) return;
+        if (data?.user) {
+          setUser(data.user);
+          void refreshUserData(authToken);
+        } else {
+          try {
+            localStorage.removeItem('scrapedia_auth_token');
+          } catch {
+            // ignore
+          }
+          setAuthToken(null);
+          setUser(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAuthToken(null);
+          setUser(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecking(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [authToken, refreshUserData]);
+
+  useEffect(() => {
+    fetch('/api/rustfs-configs/env-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { configured?: boolean; endpoint?: string | null; bucket?: string | null } | null) => {
+        if (d) {
+          setEnvRustfsStatus({
+            configured: Boolean(d.configured),
+            endpoint: d.endpoint || null,
+            bucket: d.bucket || null,
+          });
+          if (d.bucket) {
+            setNodes((prev) =>
+              prev.map((n) =>
+                n.kind === 'rustfs_upload' &&
+                (!n.config.rustfsBucket || n.config.rustfsBucket === 'scrapedia-datasets')
+                  ? { ...n, config: { ...n.config, rustfsBucket: d.bucket! } }
+                  : n
+              )
+            );
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const activeRustfs = useMemo(
+    () =>
+      rustfsConfigs.find((c) => c.id === activeRustfsId) ||
+      (user && rustfsConfigs.length > 0 ? rustfsConfigs[0] : undefined),
+    [rustfsConfigs, activeRustfsId, user]
+  );
+
+  const rustfsConnectionStatus = useMemo(() => {
+    if (activeRustfs) {
+      return {
+        connected: true,
+        label: `${activeRustfs.endpoint} · Key ${activeRustfs.accessKeyMasked}`,
+      };
+    }
+    if (envRustfsStatus?.configured && envRustfsStatus.endpoint) {
+      return {
+        connected: true,
+        label: `${envRustfsStatus.endpoint} (.env configured)`,
+      };
+    }
+    return {
+      connected: false,
+      label: 'No endpoint/keys configured (preview staging only)',
+    };
+  }, [activeRustfs, envRustfsStatus]);
 
   // Derive unified pipeline parameters from visual nodes
   const derivedParams = useMemo(() => {
@@ -133,7 +237,6 @@ export default function App() {
     const gateNode = nodes.find((n) => n.kind === 'quality_gate');
     const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
     const rustfsNode = nodes.find((n) => n.kind === 'rustfs_upload');
-    const activeRustfs = rustfsConfigs.find((c) => c.id === activeRustfsId);
 
     const searchQuery = searchNode?.config.searchQuery || 'forklift';
     const targetClass = searchNode?.config.targetClass || searchQuery;
@@ -160,13 +263,18 @@ export default function App() {
       minAreaRatio: samNode?.config.minAreaRatio ?? 0.08,
       maxAreaRatio: samNode?.config.maxAreaRatio ?? 0.88,
       colabWorkerUrl: samNode?.config.colabWorkerUrl || '',
-      rustfsEndpoint: activeRustfs?.endpoint || 'http://localhost:9000',
+      rustfsEndpoint: activeRustfs?.endpoint || envRustfsStatus?.endpoint || 'http://localhost:9000',
       rustfsBucket:
-        activeRustfs?.bucket || rustfsNode?.config.rustfsBucket || 'scrapedia-datasets',
+        rustfsNode?.config.rustfsBucket?.trim() ||
+        activeRustfs?.bucket ||
+        envRustfsStatus?.bucket ||
+        'scrapedia-datasets',
       rustfsPrefix:
-        activeRustfs?.prefix || rustfsNode?.config.rustfsPrefix || 'datasets/',
+        rustfsNode?.config.rustfsPrefix?.trim() ||
+        activeRustfs?.prefix ||
+        'datasets/',
     };
-  }, [nodes, pipelineName, rustfsConfigs, activeRustfsId]);
+  }, [nodes, pipelineName, activeRustfs, envRustfsStatus]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) || null,
@@ -358,8 +466,11 @@ export default function App() {
                 ...prev,
                 ...(payload as Partial<RunMetrics>),
               }));
+              const uploaded = Number(payload.uploadedCount || 0);
               notify(
-                `Completed: ${payload.passedSamCount} verified images (${payload.rejectedCount} rejected).`
+                uploaded > 0
+                  ? `Completed: ${payload.passedSamCount} verified, ${uploaded} uploaded to RustFS.`
+                  : `Completed: ${payload.passedSamCount} verified locally (0 uploaded to RustFS — ${payload.rejectedCount} rejected).`
               );
             }
           } catch {
@@ -454,6 +565,48 @@ export default function App() {
   const progressText = isRunning
     ? `Running · ${metrics.passedSamCount}/${derivedParams.batchSize}`
     : null;
+
+  const handleAuthenticated = (token: string, authUser: AuthUser) => {
+    try {
+      localStorage.setItem('scrapedia_auth_token', token);
+    } catch {
+      // ignore
+    }
+    setAuthToken(token);
+    setUser(authUser);
+    setAuthChecking(false);
+    notify(`Signed in as ${authUser.name || authUser.username}`);
+  };
+
+  const handleLogout = () => {
+    try {
+      localStorage.removeItem('scrapedia_auth_token');
+    } catch {
+      // ignore
+    }
+    setAuthToken(null);
+    setUser(null);
+    setSavedPipelines([]);
+    setRustfsConfigs([]);
+    setActiveRustfsId(null);
+    setDatasetItems([]);
+    setLogs([]);
+    notify('Signed out.');
+  };
+
+  if (authChecking) {
+    return (
+      <div className="h-screen w-screen bg-[#C8DAD0] flex items-center justify-center">
+        <div className="bg-white rounded-[24px] px-6 py-4 shadow-lg text-[13.5px] font-medium text-zinc-700">
+          Loading Scrapedia session...
+        </div>
+      </div>
+    );
+  }
+
+  if (!authToken || !user) {
+    return <AuthGatePage onAuthenticated={handleAuthenticated} />;
+  }
 
   return (
     <div className="h-screen w-screen bg-[#C8DAD0] p-2.5 sm:p-4 flex items-center justify-center overflow-hidden">
@@ -643,6 +796,8 @@ export default function App() {
           onUpdateEdge={handleUpdateEdge}
           onDeleteEdge={handleDeleteEdge}
           targetClass={derivedParams.targetClass}
+          rustfsConnectionStatus={rustfsConnectionStatus}
+          onOpenRustfsModal={() => setRustfsOpen(true)}
         />
 
         {/* Slide-up Execution Logs & Live Metrics Popover */}
@@ -650,7 +805,7 @@ export default function App() {
           <div className="absolute bottom-20 left-24 z-30 w-[440px] max-w-[calc(100vw-120px)] bg-[#141517] text-zinc-100 rounded-2xl shadow-2xl border border-white/10 overflow-hidden">
             <div className="px-4 py-2.5 border-b border-white/10 flex items-center justify-between">
               <div className="text-[12px] font-medium tabular-nums">
-                Run Inspector · Passed {metrics.passedSamCount} · Rejected {metrics.rejectedCount}
+                Run Inspector · Passed {metrics.passedSamCount} · Uploaded {metrics.uploadedCount} · Rejected {metrics.rejectedCount}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -698,19 +853,8 @@ export default function App() {
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         user={user}
-        onAuthenticated={(token, authUser) => {
-          setAuthToken(token);
-          setUser(authUser);
-          notify(`Signed in as ${authUser.username}`);
-        }}
-        onLogout={() => {
-          setAuthToken(null);
-          setUser(null);
-          setSavedPipelines([]);
-          setRustfsConfigs([]);
-          setActiveRustfsId(null);
-          notify('Signed out.');
-        }}
+        onAuthenticated={handleAuthenticated}
+        onLogout={handleLogout}
       />
 
       <DatasetGalleryModal

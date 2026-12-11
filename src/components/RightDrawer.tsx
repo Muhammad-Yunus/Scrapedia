@@ -509,12 +509,12 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                      Preview Batch Size (per run)
+                      Single-Pass Batch Cap (if no Loop node)
                     </label>
                     <input
                       type="number"
-                      min={3}
-                      max={24}
+                      min={1}
+                      max={5000}
                       value={selectedNode.config.batchSize || 12}
                       onChange={(e) =>
                         onUpdateNodeConfig(selectedNode.id, {
@@ -523,6 +523,9 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       }
                       className="w-full bg-white rounded-xl px-3 py-2 text-[13px] text-zinc-900 tabular-nums border border-black/[0.06] focus:outline-none"
                     />
+                    <p className="text-[10.5px] text-zinc-500 mt-1 leading-relaxed">
+                      Used only when no Loop Strategy node is connected; otherwise the pipeline runs up to Target Verified Dataset Count across loops until finished or stopped.
+                    </p>
                   </div>
                 </div>
               )}
@@ -1036,7 +1039,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                     <input
                       type="number"
                       min={1}
-                      max={40}
+                      max={100}
                       value={selectedNode.config.maxIterations || 8}
                       onChange={(e) =>
                         onUpdateNodeConfig(selectedNode.id, {

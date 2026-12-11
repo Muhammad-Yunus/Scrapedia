@@ -175,6 +175,10 @@ class PersistentLocalPythonWorker {
   private activeTokenSignature = '';
   private bootPromise: Promise<void> | null = null;
 
+  public terminate() {
+    this.reset();
+  }
+
   private reset() {
     if (this.rl) {
       this.rl.close();
@@ -190,7 +194,7 @@ class PersistentLocalPythonWorker {
     }
     while (this.waiterQueue.length > 0) {
       const rejector = this.waiterQueue.shift()!;
-      rejector({ ok: false, error: 'Local Python GPU worker terminated unexpectedly.' });
+      rejector({ ok: false, error: 'Local Python GPU worker terminated.' });
     }
     this.bootPromise = null;
   }
@@ -276,21 +280,38 @@ class PersistentLocalPythonWorker {
     minAreaRatio: number;
     maxAreaRatio: number;
     hfToken?: string;
+    abortSignal?: AbortSignal;
   }): Promise<LocalPythonVerifyResult> {
+    if (input.abortSignal?.aborted) {
+      throw new Error('Pipeline terminated by user.');
+    }
     await this.ensureStarted(input.hfToken);
+    if (input.abortSignal?.aborted) {
+      this.reset();
+      throw new Error('Pipeline terminated by user.');
+    }
     if (!this.proc || !this.proc.stdin.writable) {
       throw new Error('Local Python GPU worker stdin is not writable.');
     }
 
     return new Promise<LocalPythonVerifyResult>((resolve, reject) => {
       const timeoutMs = 120000; // allow first-time checkpoint download in Colab
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.reset();
+        reject(new Error('Pipeline terminated by user.'));
+      };
+      input.abortSignal?.addEventListener('abort', onAbort, { once: true });
+
       const timer = setTimeout(() => {
+        input.abortSignal?.removeEventListener('abort', onAbort);
         this.reset();
         reject(new Error('Local Python GPU worker inference timed out.'));
       }, timeoutMs);
 
       this.waiterQueue.push((payload) => {
         clearTimeout(timer);
+        input.abortSignal?.removeEventListener('abort', onAbort);
         if (!payload.ok) {
           resolve({
             ok: false,

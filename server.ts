@@ -36,6 +36,7 @@ import {
 import {
   checkHuggingFaceSamStatus,
   checkLocalPythonEnvironment,
+  sharedLocalPythonWorker,
 } from './src/server/localPythonWorker.ts';
 import {
   ensureLocalSearxngRunning,
@@ -752,10 +753,16 @@ async function startServer() {
     };
   }
 
+  const activePipelineRuns = new Map<
+    number,
+    { userId: number; controller: AbortController; detectorMode: string }
+  >();
+
   // ==========================================
   // 4. Pipeline Execution Engine (SSE Streaming)
   // ==========================================
   async function streamPipelineExecution(
+    req: AuthenticatedRequest,
     res: express.Response,
     params: PipelineStrategyParams,
     stageFlags: PipelineStageFlags,
@@ -771,12 +778,24 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
 
     const sendEvent = (event: string, data: unknown) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        // Ignore broken pipe on client disconnect
+      }
     };
 
-    const previewCap = Math.min(params.targetCount, Number(params.batchSize || 12), 24);
+    const requestedBatchCap = Math.max(1, Number(params.batchSize || 12));
+    const runTargetCap = stageFlags.loopEnabled
+      ? Math.max(1, Number(params.targetCount || requestedBatchCap))
+      : requestedBatchCap;
+    const extractConcurrency = Math.max(
+      1,
+      Math.min(32, Number(params.extractConcurrency || 12))
+    );
     const maxLoopIterations = stageFlags.loopEnabled
-      ? Math.min(params.maxIterations || 4, 4)
+      ? Math.max(1, Number(params.maxIterations || 8))
       : 1;
     const detectorMode = params.detectorMode || 'local_python_worker';
 
@@ -793,6 +812,22 @@ async function startServer() {
             : 'gemini-vision-api',
     });
     const runId = run.id;
+    const runController = new AbortController();
+    activePipelineRuns.set(runId, {
+      userId: options.userId,
+      controller: runController,
+      detectorMode,
+    });
+
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        runController.abort();
+      }
+    };
+    req.on('close', onClientClose);
+    res.on('close', onClientClose);
+
+    sendEvent('started', { runId, runTargetCap, maxLoopIterations });
 
     const seenSha256 = new Set<string>();
     const seenDHashes: bigint[] = [];
@@ -822,7 +857,7 @@ async function startServer() {
 
     try {
       pushLog(
-        `Starting Scrapedia pipeline for "${params.targetClass}" (batch target: ${previewCap} / dataset goal: ${params.targetCount})`
+        `Starting Scrapedia pipeline for "${params.targetClass}" (run target: ${runTargetCap} / dataset goal: ${params.targetCount} · max loops: ${maxLoopIterations} · stream batch: ${extractConcurrency})`
       );
       pushLog(
         `Active graph stages: Search -> Extract${stageFlags.preprocessEnabled ? ' -> Preprocess(Sharp)' : ''}${stageFlags.samEnabled ? ' -> SAM/Vision Detect' : ''}${stageFlags.qualityGateEnabled ? ' -> Quality Gate' : ''}${stageFlags.packEnabled ? ` -> Pack(${params.annotationFormat || 'yolo_txt'})` : ''}${stageFlags.uploadEnabled ? ' -> RustFS Store' : ''}`
@@ -940,7 +975,7 @@ async function startServer() {
 
       const seenCandidateUrls = new Set<string>();
       for (let iter = 0; iter < maxLoopIterations; iter++) {
-        if (passedSamCount >= previewCap) break;
+        if (runController.signal.aborted || passedSamCount >= runTargetCap) break;
         iterations = iter + 1;
 
         const activeQuery = getActiveSearchQuery(
@@ -965,6 +1000,8 @@ async function startServer() {
             searxngEngines: params.searxngEngines,
           }
         );
+        if (runController.signal.aborted) break;
+
         const freshCandidates = candidates.filter((c) => !seenCandidateUrls.has(c.url));
         searchedCount += freshCandidates.length;
         sendEvent('metrics', {
@@ -980,12 +1017,19 @@ async function startServer() {
           `Found ${candidates.length} candidate URLs in loop ${iterations} (${freshCandidates.length} unseen).`
         );
 
-        const sliceLimit = Math.max(18, Math.min(32, (params.batchSize || 12) * 2));
-        const batchSlice = freshCandidates.slice(0, sliceLimit);
+        const remainingNeeded = Math.max(1, runTargetCap - passedSamCount);
+        const remainingLoops = Math.max(1, maxLoopIterations - iter);
+        const perLoopCandidateCap = stageFlags.loopEnabled
+          ? Math.max(
+              extractConcurrency * 3,
+              Math.ceil((remainingNeeded * 2.5) / remainingLoops)
+            )
+          : freshCandidates.length;
+        const batchSlice = freshCandidates.slice(0, perLoopCandidateCap);
 
         for (const candidate of batchSlice) {
+          if (runController.signal.aborted || passedSamCount >= runTargetCap) break;
           seenCandidateUrls.add(candidate.url);
-          if (passedSamCount >= previewCap) break;
 
           sendEvent('stage', { stage: 'extract', iteration: iterations });
           if (stageFlags.preprocessEnabled) {
@@ -1000,8 +1044,10 @@ async function startServer() {
             params,
             stageFlags,
             seenSha256,
-            seenDHashes
+            seenDHashes,
+            runController.signal
           );
+          if (runController.signal.aborted) break;
           if (evaluated.width > 0) {
             downloadedCount++;
             if (stageFlags.preprocessEnabled) preprocessedCount++;
@@ -1157,12 +1203,45 @@ async function startServer() {
           });
         }
 
-        if (passedSamCount < previewCap && stageFlags.loopEnabled) {
+        if (!runController.signal.aborted && passedSamCount < runTargetCap && stageFlags.loopEnabled) {
           sendEvent('stage', { stage: 'loop_strategy', iteration: iterations });
           pushLog(
-            `Loop Strategy: ${passedSamCount}/${previewCap} batch verified. Expanding query strategy for next iteration.`
+            `Loop Strategy: ${passedSamCount}/${runTargetCap} batch verified. Expanding query strategy for next iteration.`
           );
         }
+      }
+
+      if (runController.signal.aborted) {
+        if (detectorMode === 'local_python_worker') {
+          sharedLocalPythonWorker.terminate();
+        }
+        pushLog(
+          `[TERMINATED] Pipeline execution stopped cleanly by user (${passedSamCount} verified, ${uploadedCount} uploaded).`
+        );
+        await repo.updateScrapeRun(options.userId, runId, {
+          status: 'aborted',
+          searchedCount,
+          downloadedCount,
+          preprocessedCount,
+          passedSamCount,
+          uploadedCount,
+          rejectedCount,
+          iterations,
+          logsJson: logs,
+          completedAt: new Date().toISOString(),
+        });
+        sendEvent('stopped', {
+          runId,
+          searchedCount,
+          downloadedCount,
+          preprocessedCount,
+          passedSamCount,
+          uploadedCount,
+          rejectedCount,
+          iterations,
+        });
+        if (!res.writableEnded) res.end();
+        return;
       }
 
       if (
@@ -1222,8 +1301,41 @@ async function startServer() {
         rejectedCount,
         iterations,
       });
-      res.end();
+      if (!res.writableEnded) res.end();
     } catch (err) {
+      if (runController.signal.aborted) {
+        if (detectorMode === 'local_python_worker') {
+          sharedLocalPythonWorker.terminate();
+        }
+        pushLog(
+          `[TERMINATED] Pipeline execution stopped cleanly by user (${passedSamCount} verified, ${uploadedCount} uploaded).`
+        );
+        await repo.updateScrapeRun(options.userId, runId, {
+          status: 'aborted',
+          searchedCount,
+          downloadedCount,
+          preprocessedCount,
+          passedSamCount,
+          uploadedCount,
+          rejectedCount,
+          iterations,
+          logsJson: logs,
+          completedAt: new Date().toISOString(),
+        });
+        sendEvent('stopped', {
+          runId,
+          searchedCount,
+          downloadedCount,
+          preprocessedCount,
+          passedSamCount,
+          uploadedCount,
+          rejectedCount,
+          iterations,
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
       const msg = err instanceof Error ? err.message : 'Execution interrupted';
       pushLog(`Error: ${msg}`);
       await repo.updateScrapeRun(options.userId, runId, {
@@ -1232,7 +1344,11 @@ async function startServer() {
         completedAt: new Date().toISOString(),
       });
       sendEvent('error', { message: msg });
-      res.end();
+      if (!res.writableEnded) res.end();
+    } finally {
+      req.off('close', onClientClose);
+      res.off('close', onClientClose);
+      activePipelineRuns.delete(runId);
     }
   }
 
@@ -1271,12 +1387,47 @@ async function startServer() {
       params
     );
 
-    await streamPipelineExecution(res, params, graphCheck.stageFlags, {
+    await streamPipelineExecution(req, res, params, graphCheck.stageFlags, {
       userId: req.user!.id,
       pipelineId: savedPipeline.id,
       datasetVersion,
       rustfsConn,
     });
+  });
+
+  app.post('/api/pipeline/stop', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const requestedRunId = req.body?.runId ? Number(req.body.runId) : null;
+    const stoppedRunIds: number[] = [];
+    let shouldTerminateLocalWorker = false;
+
+    if (requestedRunId && activePipelineRuns.has(requestedRunId)) {
+      const entry = activePipelineRuns.get(requestedRunId)!;
+      if (entry.userId === req.user!.id) {
+        entry.controller.abort();
+        stoppedRunIds.push(requestedRunId);
+        if (entry.detectorMode === 'local_python_worker') {
+          shouldTerminateLocalWorker = true;
+        }
+      }
+    }
+
+    if (stoppedRunIds.length === 0) {
+      for (const [id, entry] of activePipelineRuns.entries()) {
+        if (entry.userId === req.user!.id) {
+          entry.controller.abort();
+          stoppedRunIds.push(id);
+          if (entry.detectorMode === 'local_python_worker') {
+            shouldTerminateLocalWorker = true;
+          }
+        }
+      }
+    }
+
+    if (shouldTerminateLocalWorker) {
+      sharedLocalPythonWorker.terminate();
+    }
+
+    res.json({ ok: true, stoppedRunIds });
   });
 
   app.get('/api/runs', requireAuth, async (req: AuthenticatedRequest, res) => {

@@ -102,15 +102,18 @@ export const TerminalConsole: React.FC<TerminalConsoleProps> = ({
 
   if (mode === 'closed') return null;
 
-  const safeCap = Math.max(1, Math.min(targetCount, batchCap || 12, 24));
+  const safeCap = Math.max(1, batchCap || targetCount || 12);
   const pct = Math.min(100, Math.round((metrics.passedSamCount / safeCap) * 100));
+  const isTerminated = !isRunning && logs.some((l) => l.includes('[TERMINATED]'));
   const stageText = isRunning
     ? (activeStage && STAGE_LABEL[activeStage]) || 'Running Pipeline...'
     : logs.some((l) => l.includes('Error:') || l.includes('[ERROR]'))
       ? 'Aborted'
-      : logs.length > 0
-        ? 'Finished'
-        : 'Ready';
+      : isTerminated
+        ? 'Terminated'
+        : logs.length > 0
+          ? 'Finished'
+          : 'Ready';
 
   const heightClass =
     mode === 'collapsed'
@@ -140,7 +143,9 @@ export const TerminalConsole: React.FC<TerminalConsoleProps> = ({
                 ? 'text-emerald-400'
                 : stageText === 'Aborted'
                   ? 'text-rose-400'
-                  : 'text-zinc-400'
+                  : stageText === 'Terminated'
+                    ? 'text-amber-400'
+                    : 'text-zinc-400'
             }`}
           >
             {stageText}

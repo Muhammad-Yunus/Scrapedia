@@ -101,6 +101,7 @@ export default function App() {
   const [terminalMode, setTerminalMode] = useState<TerminalPanelMode>('closed');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const saveResetTimerRef = useRef<number | null>(null);
+  const activeRunIdRef = useRef<number | null>(null);
 
   // Project-scoped gallery state
   const [galleryProject, setGalleryProject] = useState<{
@@ -286,6 +287,7 @@ export default function App() {
   // Derive unified pipeline parameters from visual nodes + project version
   const derivedParams = useMemo(() => {
     const searchNode = nodes.find((n) => n.kind === 'image_search');
+    const extractNode = nodes.find((n) => n.kind === 'extract_fetch');
     const preprocessNode = nodes.find((n) => n.kind === 'opencv_preprocess');
     const samNode = nodes.find((n) => n.kind === 'sam_detect');
     const gateNode = nodes.find((n) => n.kind === 'quality_gate');
@@ -297,6 +299,7 @@ export default function App() {
     const targetClass = searchNode?.config.targetClass || searchQuery;
     const targetCount = loopNode?.config.targetCount || 500;
     const batchSize = searchNode?.config.batchSize || 12;
+    const extractConcurrency = extractNode?.config.batchSize || 12;
 
     return {
       pipelineName,
@@ -309,6 +312,7 @@ export default function App() {
       localFolderPath: searchNode?.config.localFolderPath || '',
       targetCount,
       batchSize,
+      extractConcurrency,
       maxIterations: loopNode?.config.maxIterations || 8,
       strategyMode: loopNode?.config.strategyMode || 'multi_angle_industrial',
       resizeWidth: preprocessNode?.config.resizeWidth || 640,
@@ -763,12 +767,16 @@ export default function App() {
           if (!dataLine) continue;
           try {
             const payload = JSON.parse(dataLine);
-            if (evtName === 'stage') {
+            if (evtName === 'started') {
+              if (payload.runId) {
+                activeRunIdRef.current = Number(payload.runId);
+              }
+            } else if (evtName === 'stage') {
               setActiveStage(payload.stage || null);
             } else if (evtName === 'metrics') {
               setMetrics(payload as RunMetrics);
             } else if (evtName === 'log') {
-              setLogs((prev) => [...prev.slice(-240), payload.line]);
+              setLogs((prev) => [...prev.slice(-600), payload.line]);
             } else if (evtName === 'item') {
               const item = payload as DatasetItem;
               if (item.pipelineId && !pipelineId) {
@@ -779,6 +787,12 @@ export default function App() {
               hasError = true;
               const errMsg = String(payload.message || 'Pipeline aborted due to error.');
               notify(errMsg);
+            } else if (evtName === 'stopped') {
+              setMetrics((prev) => ({
+                ...prev,
+                ...(payload as Partial<RunMetrics>),
+              }));
+              void refreshUserData(authToken);
             } else if (evtName === 'done' && !hasError) {
               setMetrics((prev) => ({
                 ...prev,
@@ -805,15 +819,29 @@ export default function App() {
       setIsRunning(false);
       setActiveStage(null);
       abortControllerRef.current = null;
+      activeRunIdRef.current = null;
     }
   };
 
   const handleStopPipeline = () => {
+    const runIdToStop = activeRunIdRef.current;
+    if (authToken) {
+      void fetch('/api/pipeline/stop', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ runId: runIdToStop }),
+        keepalive: true,
+      }).catch(() => {});
+    }
     abortControllerRef.current?.abort();
+    activeRunIdRef.current = null;
     setIsRunning(false);
     setActiveStage(null);
-    setLogs((prev) => [...prev, '[STOPPED] Pipeline execution aborted by user.']);
-    notify('Pipeline run stopped.');
+    setLogs((prev) => [...prev, '[TERMINATED] Pipeline execution stopped by user.']);
+    notify('Pipeline terminated.');
   };
 
   const handleAutoOptimize = () => {
@@ -910,7 +938,7 @@ export default function App() {
   };
 
   const progressText = isRunning
-    ? `Running · ${metrics.passedSamCount}/${Math.min(derivedParams.targetCount, derivedParams.batchSize, 24)}`
+    ? `Running · ${metrics.passedSamCount}/${Math.min(derivedParams.targetCount, derivedParams.batchSize)}`
     : null;
 
   const handleAuthenticated = (token: string, authUser: AuthUser) => {
@@ -1248,7 +1276,11 @@ export default function App() {
                   isRunning={isRunning}
                   activeStage={activeStage}
                   metrics={metrics}
-                  batchCap={derivedParams.batchSize}
+                  batchCap={
+                    nodes.some((n) => n.kind === 'loop_strategy')
+                      ? derivedParams.targetCount
+                      : derivedParams.batchSize
+                  }
                   targetCount={derivedParams.targetCount}
                   activeVersion={activeVersion}
                   logs={logs}

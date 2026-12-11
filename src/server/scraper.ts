@@ -29,6 +29,7 @@ export interface PipelineStrategyParams {
   localFolderPath?: string;
   targetCount: number;
   batchSize: number;
+  extractConcurrency?: number;
   maxIterations: number;
   resizeWidth: number;
   resizeHeight: number;
@@ -931,7 +932,8 @@ async function verifyWithRemoteColabSam31(
   workerUrl: string,
   imageBytes: Buffer,
   mime: string,
-  params: PipelineStrategyParams
+  params: PipelineStrategyParams,
+  abortSignal?: AbortSignal
 ): Promise<
   | {
       reachable: true;
@@ -946,31 +948,38 @@ async function verifyWithRemoteColabSam31(
       error: string;
     }
 > {
+  if (abortSignal?.aborted) {
+    throw new Error('Pipeline terminated by user.');
+  }
   try {
     const endpoint = validateServiceEndpointUrl(workerUrl);
     const target = `${endpoint.toString().replace(/\/$/, '')}/api/sam3/verify`;
     const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    abortSignal?.addEventListener('abort', onParentAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), 18000);
-    const resp = await fetch(target, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        imageBase64: imageBytes.toString('base64'),
-        mimeType: mime,
-        targetClass: params.targetClass,
-        confidenceThreshold: params.samConfidenceThreshold,
-        minAreaRatio: params.minAreaRatio,
-        maxAreaRatio: params.maxAreaRatio,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (!resp.ok) {
-      return {
-        reachable: false,
-        error: `Colab SAM 3.1 worker returned HTTP ${resp.status}`,
-      };
-    }
+    try {
+      const resp = await fetch(target, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: imageBytes.toString('base64'),
+          mimeType: mime,
+          targetClass: params.targetClass,
+          confidenceThreshold: params.samConfidenceThreshold,
+          minAreaRatio: params.minAreaRatio,
+          maxAreaRatio: params.maxAreaRatio,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onParentAbort);
+      if (!resp.ok) {
+        return {
+          reachable: false,
+          error: `Colab SAM 3.1 worker returned HTTP ${resp.status}`,
+        };
+      }
     const data = (await resp.json()) as {
       passed?: boolean;
       samScore?: number;
@@ -988,15 +997,22 @@ async function verifyWithRemoteColabSam31(
         rejectReason: data.rejectReason || 'sam3_no_object_detected',
       };
     }
-    return {
-      reachable: true,
-      ok: Boolean(data.passed),
-      samScore: Number(data.samScore ?? 0),
-      areaRatio: Number(data.areaRatio ?? 0),
-      bbox: data.bbox,
-      rejectReason: data.rejectReason || null,
-    };
+      return {
+        reachable: true,
+        ok: Boolean(data.passed),
+        samScore: Number(data.samScore ?? 0),
+        areaRatio: Number(data.areaRatio ?? 0),
+        bbox: data.bbox,
+        rejectReason: data.rejectReason || null,
+      };
+    } finally {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onParentAbort);
+    }
   } catch (err) {
+    if (abortSignal?.aborted) {
+      throw new Error('Pipeline terminated by user.');
+    }
     return {
       reachable: false,
       error: err instanceof Error ? err.message : 'Colab SAM 3.1 worker request failed',
@@ -1118,8 +1134,12 @@ export async function evaluateCandidate(
   params: PipelineStrategyParams,
   stageFlags: PipelineStageFlags,
   seenSha256: Set<string>,
-  seenDHashes: bigint[]
+  seenDHashes: bigint[],
+  abortSignal?: AbortSignal
 ): Promise<EvaluatedCandidate> {
+  if (abortSignal?.aborted) {
+    throw new Error('Pipeline terminated by user.');
+  }
   const safeName = `${params.targetClass.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${crypto
     .createHash('sha1')
     .update(candidate.url)
@@ -1127,32 +1147,39 @@ export async function evaluateCandidate(
     .slice(0, 10)}.jpg`;
 
   const downloadCandidateImage = async (rawTargetUrl: string): Promise<Buffer | null> => {
+    if (abortSignal?.aborted) return null;
     try {
       const validated = validateExternalImageUrl(rawTargetUrl);
       const controller = new AbortController();
+      const onParentAbort = () => controller.abort();
+      abortSignal?.addEventListener('abort', onParentAbort, { once: true });
       const timer = setTimeout(() => controller.abort(), 9000);
-      const resp = await fetch(validated.toString(), {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,*/*;q=0.8',
-          Referer: `${validated.origin}/`,
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!resp.ok) return null;
-      const ct = (resp.headers.get('content-type') || '').toLowerCase();
-      if (ct.includes('svg') || ct.includes('text/html') || ct.includes('application/json')) {
-        return null;
-      }
-      if (!ct || ct.startsWith('image/') || ct.includes('octet-stream')) {
-        const arrBuf = await resp.arrayBuffer();
-        if (arrBuf.byteLength > 2048 && arrBuf.byteLength <= 12 * 1024 * 1024) {
-          return Buffer.from(arrBuf);
+      try {
+        const resp = await fetch(validated.toString(), {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,*/*;q=0.8',
+            Referer: `${validated.origin}/`,
+          },
+          signal: controller.signal,
+        });
+        if (!resp.ok) return null;
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('svg') || ct.includes('text/html') || ct.includes('application/json')) {
+          return null;
         }
+        if (!ct || ct.startsWith('image/') || ct.includes('octet-stream')) {
+          const arrBuf = await resp.arrayBuffer();
+          if (arrBuf.byteLength > 2048 && arrBuf.byteLength <= 12 * 1024 * 1024) {
+            return Buffer.from(arrBuf);
+          }
+        }
+        return null;
+      } finally {
+        clearTimeout(timer);
+        abortSignal?.removeEventListener('abort', onParentAbort);
       }
-      return null;
     } catch {
       return null;
     }
@@ -1160,8 +1187,11 @@ export async function evaluateCandidate(
 
   // Always try the full-resolution source URL first; only fall back to thumbnail if unreachable
   let downloadedBuffer = await downloadCandidateImage(candidate.url);
-  if (!downloadedBuffer && candidate.thumbUrl && candidate.thumbUrl !== candidate.url) {
+  if (!downloadedBuffer && candidate.thumbUrl && candidate.thumbUrl !== candidate.url && !abortSignal?.aborted) {
     downloadedBuffer = await downloadCandidateImage(candidate.thumbUrl);
+  }
+  if (abortSignal?.aborted) {
+    throw new Error('Pipeline terminated by user.');
   }
 
   if (!downloadedBuffer) {
@@ -1341,6 +1371,10 @@ export async function evaluateCandidate(
     };
   }
 
+  if (abortSignal?.aborted) {
+    throw new Error('Pipeline terminated by user.');
+  }
+
   const detectorMode = params.detectorMode || 'local_python_worker';
   let rawBBox: [number, number, number, number] = [0, 0, 0, 0];
   let samScore = 0;
@@ -1357,6 +1391,7 @@ export async function evaluateCandidate(
         minAreaRatio: params.minAreaRatio,
         maxAreaRatio: params.maxAreaRatio,
         hfToken: params.hfToken,
+        abortSignal,
       });
       if (!localRes.ok) {
         throw new Error(localRes.error || 'Local Python GPU worker inference failed.');
@@ -1396,7 +1431,8 @@ export async function evaluateCandidate(
         params.colabWorkerUrl,
         normalizedJpeg,
         'image/jpeg',
-        params
+        params,
+        abortSignal
       );
       if (!remote.reachable) {
         throw new Error(remote.error);

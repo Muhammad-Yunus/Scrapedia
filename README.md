@@ -12,6 +12,11 @@
 [![OpenCV](https://img.shields.io/badge/OpenCV-Preprocess-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
 [![RustFS](https://img.shields.io/badge/RustFS-S3_Storage-DEA584?style=for-the-badge&logo=rust&logoColor=black)](https://rustfs.com/)
 
+<p>
+  <strong>Try in Google Colab</strong><br />
+  <a href="https://colab.research.google.com/github/Muhammad-Yunus/Scrapedia/blob/main/Scrapedia_Colab_Runtime.ipynb" target="_blank"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a>
+</p>
+
 </div>
 
 ---
@@ -83,6 +88,10 @@ scrapedia/
 │   ├── App.tsx                          # Main Scrapedia workspace shell & SSE execution client
 │   ├── index.css                        # Tailwind CSS v4 styles, dot-grid & flow animations
 │   └── main.tsx                         # React DOM entry point
+├── python/
+│   └── sam_worker.py                    # Direct stdio CUDA / MPS worker for SAM 3.1 / SAM 3 / SAM 2.1
+├── requirements-gpu.txt                 # Python CUDA GPU dependencies for Colab & Linux GPU hosts
+├── Scrapedia_Colab_Runtime.ipynb        # Turnkey Colab notebook (install, .env upload, build, run)
 ├── server.ts                            # Express API + Vite dev middleware / static prod server
 ├── index.html                           # HTML entry point & typography imports
 ├── package.json                         # Dependencies & build scripts
@@ -226,11 +235,9 @@ ENV NODE_ENV=production
 CMD ["npm", "start"]
 ```
 
-### Option C: Offloading Heavy SAM 3.1 CUDA Batches to Google Colab
-1. Open Scrapedia and configure your **Image Search**, **OpenCV Crop**, **SAM 3.1 Detect**, **Loop Strategy**, and **RustFS Store** nodes.
-2. Click the **Export Google Colab CUDA Script** button in the bottom toolbar (or the Globe/Rocket icon on the left sidebar).
-3. Download the generated `.ipynb` file and upload it to [Google Colab](https://colab.research.google.com/) with **Runtime → Change runtime type → T4 / A100 GPU**.
-4. Provide your `RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, and `RUSTFS_SECRET_KEY` environment secrets in Colab and run all cells to scrape, verify with SAM 3.1 CUDA, and push directly to RustFS.
+### Option C: Full-Stack Runtime or CUDA Batch Execution on Google Colab
+1. **Full-Stack Colab Runtime**: Upload `Scrapedia_Colab_Runtime.ipynb` to [Google Colab](https://colab.research.google.com/) (**Runtime → Change runtime type → T4 / L4 / A100 GPU**) and run the cells sequentially to install Node.js 22 + `requirements-gpu.txt` + Local SearXNG, upload your `.env` file via the interactive upload form, build `dist/`, and launch Scrapedia over Ngrok with direct local Python GPU execution (`python/sam_worker.py`).
+2. **Standalone Pipeline Export**: Alternatively, click **Colab Script** inside Scrapedia to export a project-specific `.py` or `.ipynb` batch script that verifies datasets with SAM 3.1 / 2.1 CUDA and pushes directly to RustFS.
 
 ### Git Housekeeping Note
 If `public/assets/aistudio/` was previously committed to your remote repository before being added to `.gitignore`, untrack it from git without deleting local files:

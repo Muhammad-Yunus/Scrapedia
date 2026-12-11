@@ -1,0 +1,17 @@
+# Scrapedia — Python GPU Worker & SAM 3.1 / SAM 2.1 CUDA Dependencies
+# Install on Google Colab or Linux CUDA hosts:
+#   pip install -r requirements-gpu.txt
+
+torch>=2.4.0
+torchvision>=0.19.0
+ultralytics>=8.4.0
+opencv-python-headless>=4.10.0
+pillow>=10.4.0
+numpy>=1.26.4,<3.0.0
+huggingface_hub>=0.25.0
+requests>=2.32.0
+boto3>=1.35.0
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+pyngrok>=7.2.0

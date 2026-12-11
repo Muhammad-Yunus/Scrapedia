@@ -75,7 +75,7 @@ export interface EvaluatedCandidate {
   yoloLabel: string;
 }
 
-function buildQueryVariations(baseQuery: string, strategyMode: string): string[] {
+export function buildQueryVariations(baseQuery: string, strategyMode: string): string[] {
   const clean = baseQuery.trim() || 'object';
   if (strategyMode === 'strict_single_query') {
     return [clean];
@@ -83,20 +83,29 @@ function buildQueryVariations(baseQuery: string, strategyMode: string): string[]
   if (strategyMode === 'multi_angle_industrial') {
     return [
       clean,
-      `${clean} warehouse`,
-      `${clean} industrial`,
-      `${clean} outdoor`,
       `${clean} close up`,
       `${clean} side view`,
+      `${clean} outdoor`,
+      `${clean} high resolution`,
+      `${clean} studio photo`,
     ];
   }
   return [
     clean,
     `${clean} photo`,
-    `${clean} street`,
+    `${clean} close up`,
     `${clean} outdoor`,
-    `${clean} workspace`,
+    `${clean} high resolution`,
   ];
+}
+
+export function getActiveSearchQuery(
+  baseQuery: string,
+  iteration: number,
+  strategyMode: string
+): string {
+  const variants = buildQueryVariations(baseQuery, strategyMode);
+  return variants[iteration % variants.length];
 }
 
 export async function searchWikimediaCommons(
@@ -522,7 +531,12 @@ export async function searchSearxngImages(
       }>;
     };
 
-    const out: SearchCandidate[] = [];
+    const isLikelyThumbnailUrl = (raw: string): boolean =>
+      /(?:encrypted-tbn\d*\.gstatic\.com|tse\d+\.mm\.bing\.net\/th|i\.pinimg\.com\/(?:75x|136x|170x|236x)|thumbnails?|\/thumb\/)/i.test(
+        raw
+      );
+
+    const scored: Array<{ candidate: SearchCandidate; rankScore: number }> = [];
     const seen = new Set<string>();
 
     for (const item of data.results || []) {
@@ -547,30 +561,46 @@ export async function searchSearxngImages(
 
         let width = 800;
         let height = 600;
+        let hasExplicitRes = false;
         if (typeof item.resolution === 'string') {
           const match = item.resolution.match(/(\d+)\s*[x×]\s*(\d+)/i);
           if (match) {
-            width = Number(match[1]) || 800;
-            height = Number(match[2]) || 600;
+            const parsedW = Number(match[1]) || 0;
+            const parsedH = Number(match[2]) || 0;
+            if (parsedW > 0 && parsedH > 0) {
+              if (Math.min(parsedW, parsedH) < 256) {
+                continue;
+              }
+              width = parsedW;
+              height = parsedH;
+              hasExplicitRes = true;
+            }
           }
         }
 
         seen.add(imgUrlStr);
-        out.push({
-          url: imgUrlStr,
-          thumbUrl: thumbStr,
-          title: item.title || `searxng_${item.engine || 'image'}`,
-          domain: parsedImg.hostname,
-          width,
-          height,
-          mime: 'image/jpeg',
+        const areaScore = hasExplicitRes ? width * height : 800 * 600;
+        const thumbPenalty = isLikelyThumbnailUrl(imgUrlStr) ? 0.1 : 1.0;
+
+        scored.push({
+          candidate: {
+            url: imgUrlStr,
+            thumbUrl: thumbStr,
+            title: item.title || `searxng_${item.engine || 'image'}`,
+            domain: parsedImg.hostname,
+            width,
+            height,
+            mime: 'image/jpeg',
+          },
+          rankScore: areaScore * thumbPenalty,
         });
       } catch {
         continue;
       }
     }
 
-    return out;
+    scored.sort((a, b) => b.rankScore - a.rankScore);
+    return scored.map((entry) => entry.candidate);
   } catch {
     return [];
   }
@@ -1096,27 +1126,42 @@ export async function evaluateCandidate(
     .digest('hex')
     .slice(0, 10)}.jpg`;
 
-  let downloadedBuffer: Buffer | null = null;
-  try {
-    const validated = validateExternalImageUrl(candidate.thumbUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
-    const resp = await fetch(validated.toString(), {
-      headers: { 'User-Agent': 'ScrapediaDatasetBuilder/1.0' },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (resp.ok) {
-      const ct = resp.headers.get('content-type') || '';
-      if (ct.startsWith('image/')) {
+  const downloadCandidateImage = async (rawTargetUrl: string): Promise<Buffer | null> => {
+    try {
+      const validated = validateExternalImageUrl(rawTargetUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      const resp = await fetch(validated.toString(), {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/apng,image/jpeg,image/png,*/*;q=0.8',
+          Referer: `${validated.origin}/`,
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return null;
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('svg') || ct.includes('text/html') || ct.includes('application/json')) {
+        return null;
+      }
+      if (!ct || ct.startsWith('image/') || ct.includes('octet-stream')) {
         const arrBuf = await resp.arrayBuffer();
         if (arrBuf.byteLength > 2048 && arrBuf.byteLength <= 12 * 1024 * 1024) {
-          downloadedBuffer = Buffer.from(arrBuf);
+          return Buffer.from(arrBuf);
         }
       }
+      return null;
+    } catch {
+      return null;
     }
-  } catch {
-    downloadedBuffer = null;
+  };
+
+  // Always try the full-resolution source URL first; only fall back to thumbnail if unreachable
+  let downloadedBuffer = await downloadCandidateImage(candidate.url);
+  if (!downloadedBuffer && candidate.thumbUrl && candidate.thumbUrl !== candidate.url) {
+    downloadedBuffer = await downloadCandidateImage(candidate.thumbUrl);
   }
 
   if (!downloadedBuffer) {

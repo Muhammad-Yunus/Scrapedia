@@ -26,6 +26,7 @@ import {
 } from './src/server/rustfs.ts';
 import {
   evaluateCandidate,
+  getActiveSearchQuery,
   type PipelineStageFlags,
   type PipelineStrategyParams,
   searchImagesBatch,
@@ -905,15 +906,21 @@ async function startServer() {
         `Project dataset version: ${options.datasetVersion} | Crawl source: ${crawlMode}`
       );
 
+      const seenCandidateUrls = new Set<string>();
       for (let iter = 0; iter < maxLoopIterations; iter++) {
         if (passedSamCount >= previewCap) break;
         iterations = iter + 1;
 
+        const activeQuery = getActiveSearchQuery(
+          params.searchQuery,
+          iter,
+          params.strategyMode
+        );
         sendEvent('stage', { stage: 'search', iteration: iterations });
         pushLog(
           crawlMode === 'seed_urls'
             ? `Loop ${iterations}: Crawling configured Seed URLs / folder index...`
-            : `Loop ${iterations}: Querying image sources (${crawlMode}) for "${params.searchQuery}"...`
+            : `Loop ${iterations}: Querying image sources (${crawlMode}) for "${activeQuery}"...`
         );
         const candidates = await searchImagesBatch(
           params.searchQuery,
@@ -926,7 +933,8 @@ async function startServer() {
             searxngEngines: params.searxngEngines,
           }
         );
-        searchedCount += candidates.length;
+        const freshCandidates = candidates.filter((c) => !seenCandidateUrls.has(c.url));
+        searchedCount += freshCandidates.length;
         sendEvent('metrics', {
           searchedCount,
           downloadedCount,
@@ -936,11 +944,15 @@ async function startServer() {
           rejectedCount,
           iterations,
         });
-        pushLog(`Found ${candidates.length} candidate URLs in loop ${iterations}.`);
+        pushLog(
+          `Found ${candidates.length} candidate URLs in loop ${iterations} (${freshCandidates.length} unseen).`
+        );
 
-        const batchSlice = candidates.slice(0, 14);
+        const sliceLimit = Math.max(18, Math.min(32, (params.batchSize || 12) * 2));
+        const batchSlice = freshCandidates.slice(0, sliceLimit);
 
         for (const candidate of batchSlice) {
+          seenCandidateUrls.add(candidate.url);
           if (passedSamCount >= previewCap) break;
 
           sendEvent('stage', { stage: 'extract', iteration: iterations });

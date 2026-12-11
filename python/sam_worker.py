@@ -207,7 +207,8 @@ class SamWorkerEngine:
         from PIL import Image  # type: ignore
 
         raw_b64 = str(req.get("imageBase64") or "")
-        target_class = str(req.get("targetClass") or "object").strip()
+        raw_target_class = str(req.get("targetClass") or "object").strip()
+        target_class = " ".join(raw_target_class.replace("_", " ").replace("-", " ").split()) or "object"
         requested_model = str(req.get("samModel") or "auto")
         min_conf = float(req.get("confidenceThreshold", 0.5))
         min_area = float(req.get("minAreaRatio", 0.08))
@@ -292,12 +293,13 @@ class SamWorkerEngine:
             with torch.inference_mode():
                 if hasattr(self.box_detector, "set_classes"):
                     try:
-                        self.box_detector.set_classes([target_class], self.box_detector.get_text_pe([target_class]))
-                    except TypeError:
+                        text_pe = self.box_detector.get_text_pe([target_class])
+                        self.box_detector.set_classes([target_class], text_pe)
+                    except Exception:
                         self.box_detector.set_classes([target_class])
                 det_res = self.box_detector.predict(
                     img_np,
-                    conf=min(min_conf, 0.20),
+                    conf=min(min_conf, 0.12),
                     device=self.hw.get("device", "cpu"),
                     verbose=False,
                 )

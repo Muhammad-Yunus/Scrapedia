@@ -44,11 +44,31 @@ function resolvePythonBin(): string {
   return process.env.SCRAPEDIA_PYTHON_BIN?.trim() || 'python3';
 }
 
+const inflightHealthChecks = new Map<string, Promise<LocalPythonHealthResult>>();
+const cachedHealthChecks = new Map<
+  string,
+  { expiresAt: number; result: LocalPythonHealthResult }
+>();
+
 export async function checkLocalPythonEnvironment(
   samModel = 'auto',
   hfToken?: string
 ): Promise<LocalPythonHealthResult> {
-  return new Promise((resolve) => {
+  const tokenSig = hfToken?.trim()
+    ? `custom:${hfToken.trim().slice(0, 8)}:${hfToken.trim().length}`
+    : 'env';
+  const cacheKey = `${resolvePythonBin()}::${samModel}::${tokenSig}`;
+  const cached = cachedHealthChecks.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.result;
+  }
+
+  const inflight = inflightHealthChecks.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = new Promise<LocalPythonHealthResult>((resolve) => {
     const pyBin = resolvePythonBin();
     const child = spawn(pyBin, [WORKER_SCRIPT_PATH, '--health', '--model', samModel], {
       env: buildWorkerEnv(hfToken),
@@ -132,6 +152,16 @@ export async function checkLocalPythonEnvironment(
         message: stderrBuf.trim() || 'Local Python worker did not return valid health status.',
       });
     });
+  });
+
+  inflightHealthChecks.set(cacheKey, promise);
+  return promise.then((result) => {
+    inflightHealthChecks.delete(cacheKey);
+    cachedHealthChecks.set(cacheKey, {
+      expiresAt: Date.now() + 15_000,
+      result,
+    });
+    return result;
   });
 }
 

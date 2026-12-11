@@ -176,6 +176,10 @@ async function startServer() {
     });
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get('/api/health/db', async (_req, res) => {
     try {
       if (!isPostgresConfigured()) {

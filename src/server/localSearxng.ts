@@ -78,10 +78,16 @@ async function probeHttpAlive(): Promise<boolean> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);
+    const headers = {
+      'X-Forwarded-For': '127.0.0.1',
+      'X-Real-IP': '127.0.0.1',
+    };
     const resp = await fetch(`${LOCAL_SEARXNG_URL}/healthz`, {
+      headers,
       signal: controller.signal,
     }).catch(() =>
       fetch(`${LOCAL_SEARXNG_URL}/`, {
+        headers,
         signal: controller.signal,
       })
     );

@@ -11,6 +11,42 @@ const SEARXNG_DIR = path.resolve(process.cwd(), '.searxng');
 const VENV_PYTHON = path.join(SEARXNG_DIR, 'venv', 'bin', 'python');
 const REPO_DIR = path.join(SEARXNG_DIR, 'repo');
 const SETTINGS_FILE = path.join(SEARXNG_DIR, 'settings.yml');
+const WEBAPP_ENTRY = path.join(REPO_DIR, 'searx', 'webapp.py');
+
+const DEFAULT_SETTINGS_YML = `use_default_settings: true
+
+server:
+  port: 8888
+  bind_address: "127.0.0.1"
+  secret_key: "scrapedia-runtime-replaced"
+  limiter: false
+  image_proxy: false
+  method: "GET"
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "en"
+  formats:
+    - html
+    - json
+
+engines:
+  - name: google images
+    disabled: false
+  - name: bing images
+    disabled: false
+  - name: duckduckgo images
+    disabled: false
+  - name: qwant images
+    disabled: false
+`;
+
+function ensureSettingsFile(): void {
+  if (!fs.existsSync(SETTINGS_FILE) && fs.existsSync(SEARXNG_DIR)) {
+    fs.writeFileSync(SETTINGS_FILE, DEFAULT_SETTINGS_YML, 'utf8');
+  }
+}
 
 let childProc: ChildProcess | null = null;
 let startingPromise: Promise<{ ok: boolean; url: string; message: string }> | null = null;
@@ -26,7 +62,8 @@ function getRuntimeSecret(): string {
 }
 
 export function isLocalSearxngInstalled(): boolean {
-  return fs.existsSync(VENV_PYTHON) && fs.existsSync(REPO_DIR) && fs.existsSync(SETTINGS_FILE);
+  ensureSettingsFile();
+  return fs.existsSync(VENV_PYTHON) && fs.existsSync(WEBAPP_ENTRY) && fs.existsSync(SETTINGS_FILE);
 }
 
 export function getLocalSearxngBaseUrl(): string {

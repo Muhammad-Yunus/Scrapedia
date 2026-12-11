@@ -22,10 +22,15 @@
 
 ## Screenshots
 
-### Visual Flow Canvas
-Design multi-stage scraping, preprocessing, quality gating, looping, and storage workflows on an interactive dot-grid canvas.
+### Visual Flow Canvas & Docked Execution Console
+Design multi-stage scraping, preprocessing, quality gating, looping, and storage workflows on an interactive dot-grid canvas with a live docked terminal console.
 
 ![Scrapedia Visual Flow Canvas](docs/scrapedia-canvas.png)
+
+### Dataset Projects & Version Management
+Organize isolated dataset projects with per-project crawl strategies, target counts, version branching (`v1`, `v2`, ...), structured RustFS prefixes, and quick-start templates.
+
+![Scrapedia Dataset Projects](docs/scrapedia-projects.png)
 
 ### Node Parameter & SAM 3.1 CUDA Inspector
 Click any node to configure OpenCV resize/blur gates, SAM 3.1 Hiera backbone thresholds, adaptive loop strategies, or a remote Google Colab CUDA worker URL.
@@ -45,6 +50,7 @@ Export your configured visual flow into a ready-to-run `.py` script or `.ipynb` 
 scrapedia/
 ├── docs/                                # Documentation screenshots & visual assets
 │   ├── scrapedia-canvas.png
+│   ├── scrapedia-projects.png
 │   ├── scrapedia-inspector.png
 │   └── scrapedia-colab-export.png
 ├── drizzle/                             # Generated Drizzle Kit SQL migrations (on db:push / generate)

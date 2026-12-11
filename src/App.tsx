@@ -298,7 +298,7 @@ export default function App() {
 
     return {
       pipelineName,
-      crawlMode: searchNode?.config.crawlMode || 'multi_source_web',
+      crawlMode: searchNode?.config.crawlMode || 'searxng',
       searxngUrl: searchNode?.config.searxngUrl || '',
       searxngEngines: searchNode?.config.searxngEngines || '',
       searchQuery,
@@ -598,26 +598,43 @@ export default function App() {
     setSelectedNodeId(null);
   }, []);
 
-  const handleConnectNodes = useCallback((sourceId: string, targetId: string) => {
-    if (!sourceId || !targetId || sourceId === targetId) return;
-    setEdges((prev) => {
-      if (prev.some((e) => e.source === sourceId && e.target === targetId)) {
-        return prev;
-      }
-      return [
-        ...prev,
-        {
-          id: `edge_${sourceId}_${targetId}_${Date.now().toString(36).slice(-3)}`,
-          source: sourceId,
-          target: targetId,
-          sourcePort: 'right',
-          targetPort: 'left',
-          color: 'charcoal',
-          label: 'Flow route',
-        },
-      ];
-    });
-  }, []);
+  const handleConnectNodes = useCallback(
+    (
+      sourceId: string,
+      targetId: string,
+      sourcePort: 'top' | 'right' | 'bottom' | 'left' = 'right',
+      targetPort: 'top' | 'right' | 'bottom' | 'left' = 'left'
+    ) => {
+      if (!sourceId || !targetId || sourceId === targetId) return;
+      setEdges((prev) => {
+        const existingIdx = prev.findIndex(
+          (e) => e.source === sourceId && e.target === targetId
+        );
+        if (existingIdx !== -1) {
+          const updated = [...prev];
+          updated[existingIdx] = {
+            ...updated[existingIdx],
+            sourcePort,
+            targetPort,
+          };
+          return updated;
+        }
+        return [
+          ...prev,
+          {
+            id: `edge_${sourceId}_${targetId}_${Date.now().toString(36).slice(-3)}`,
+            source: sourceId,
+            target: targetId,
+            sourcePort,
+            targetPort,
+            color: 'charcoal',
+            label: 'Flow route',
+          },
+        ];
+      });
+    },
+    []
+  );
 
   const handleUpdateEdge = useCallback((edgeId: string, patch: Partial<FlowEdge>) => {
     setEdges((prev) => prev.map((e) => (e.id === edgeId ? { ...e, ...patch } : e)));
@@ -1187,6 +1204,7 @@ export default function App() {
                   onSelectEdge={setSelectedEdgeId}
                   onMoveNode={handleMoveNode}
                   onAddNode={handleAddNode}
+                  onConnectNodes={handleConnectNodes}
                   onRunPipeline={handleRunPipeline}
                   onStopPipeline={handleStopPipeline}
                   onSavePipeline={handleSavePipeline}

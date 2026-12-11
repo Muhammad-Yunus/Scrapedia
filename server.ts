@@ -824,7 +824,7 @@ async function startServer() {
       );
 
       // Strict Pre-Flight Checks (Zero Dummy Fallbacks)
-      if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
+      if (stageFlags.samEnabled) {
         if (detectorMode === 'local_python_worker') {
           const localHealth = await checkLocalPythonEnvironment(
             params.samModel || 'auto',
@@ -856,7 +856,9 @@ async function startServer() {
           pushLog('Detector Engine: Gemini Vision object localization + quality gate.');
         }
       } else {
-        pushLog('No detection/gate node connected — running extraction/preprocessing only.');
+        pushLog(
+          'No SAM 3.1 / Vision Detect node connected — running extraction & preprocessing without object bounding-box detection.'
+        );
       }
 
       if (stageFlags.uploadEnabled) {
@@ -876,7 +878,7 @@ async function startServer() {
       }
 
       // Validate crawl mode inputs
-      const crawlMode = params.crawlMode || 'multi_source_web';
+      const crawlMode = params.crawlMode || 'searxng';
       if (crawlMode === 'local_folder_colab') {
         throw new Error(
           `Crawl mode is set to "Local Folder (Colab)". Web server cannot access your local/Google Drive directory "${params.localFolderPath || '/content/raw_images'}". Export the Colab CUDA script and run it in Google Colab, or switch Crawl Source to Web Search / SearXNG / Seed URLs.`
@@ -1001,7 +1003,13 @@ async function startServer() {
                 }
               }
 
-              if (stageFlags.packEnabled && (format === 'coco_json' || format === 'both')) {
+              if (
+                stageFlags.packEnabled &&
+                (format === 'coco_json' || format === 'both') &&
+                evaluated.verifierMode !== 'none' &&
+                evaluated.bbox[2] > 0 &&
+                evaluated.bbox[3] > 0
+              ) {
                 const imgIdx = cocoImages.length + 1;
                 cocoImages.push({
                   id: imgIdx,
@@ -1066,6 +1074,7 @@ async function startServer() {
             labelClass: evaluated.labelClass,
             qualityStatus: evaluated.qualityStatus,
             rejectReason: evaluated.rejectReason,
+            verifierMode: evaluated.verifierMode,
             rustfsObjectKey,
             previewUrl: evaluated.previewUrl,
           };
@@ -1086,7 +1095,6 @@ async function startServer() {
             runId,
             datasetVersion: options.datasetVersion,
             ...itemPayload,
-            verifierMode: evaluated.verifierMode,
             createdAt: insertedItems[0]?.createdAt ?? new Date().toISOString(),
           });
 

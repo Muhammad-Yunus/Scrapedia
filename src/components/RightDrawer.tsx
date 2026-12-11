@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -31,7 +32,12 @@ interface RightDrawerProps {
   onAddNode: (kind: NodeKind) => void;
   onUpdateNodeConfig: (nodeId: string, configPatch: Partial<NodeConfig>, subtitle?: string) => void;
   onDeleteNode: (nodeId: string) => void;
-  onConnectNodes: (sourceId: string, targetId: string) => void;
+  onConnectNodes: (
+    sourceId: string,
+    targetId: string,
+    sourcePort?: 'top' | 'right' | 'bottom' | 'left',
+    targetPort?: 'top' | 'right' | 'bottom' | 'left'
+  ) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
   projectName: string;
@@ -337,7 +343,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       Crawl Source Mode
                     </label>
                     <select
-                      value={selectedNode.config.crawlMode || 'multi_source_web'}
+                      value={selectedNode.config.crawlMode || 'searxng'}
                       onChange={(e) => {
                         const mode = e.target.value as CrawlMode;
                         const sub =
@@ -413,7 +419,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                             onUpdateNodeConfig(
                               selectedNode.id,
                               { searchQuery: e.target.value },
-                              selectedNode.config.crawlMode === 'searxng'
+                              (selectedNode.config.crawlMode || 'searxng') === 'searxng'
                                 ? `SearXNG ${e.target.value || 'object'}`
                                 : `Query ${e.target.value || 'object'}`
                             )
@@ -422,7 +428,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         />
                       </div>
 
-                      {selectedNode.config.crawlMode === 'searxng' && (
+                      {(selectedNode.config.crawlMode || 'searxng') === 'searxng' && (
                         <div className="space-y-2.5 p-2.5 rounded-xl bg-white/75 border border-black/[0.06]">
                           <div>
                             <label className="block text-[11px] font-medium text-zinc-700 mb-1">
@@ -1195,8 +1201,28 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
               </button>
               <div className="pb-3 border-b border-black/[0.06]">
                 <h3 className="text-[14px] font-semibold text-zinc-900">Route Connector</h3>
-                <p className="text-[11.5px] text-zinc-500">Configure data flow branch styling</p>
+                <p className="text-[11.5px] text-zinc-500">
+                  {nodes.find((n) => n.id === selectedEdge.source)?.title || selectedEdge.source}{' '}
+                  ({selectedEdge.sourcePort}) →{' '}
+                  {nodes.find((n) => n.id === selectedEdge.target)?.title || selectedEdge.target}{' '}
+                  ({selectedEdge.targetPort})
+                </p>
               </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateEdge(selectedEdge.id, {
+                    source: selectedEdge.target,
+                    target: selectedEdge.source,
+                    sourcePort: selectedEdge.targetPort,
+                    targetPort: selectedEdge.sourcePort,
+                  })
+                }
+                className="w-full py-2 px-3 rounded-xl bg-white text-zinc-800 text-[12px] font-medium border border-black/[0.08] hover:bg-zinc-50 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                Reverse Direction (Source ↔ Target)
+              </button>
               <div>
                 <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
                   Edge Label

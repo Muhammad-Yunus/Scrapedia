@@ -95,6 +95,7 @@ export interface DatasetItemRecord {
   labelClass: string;
   qualityStatus: string;
   rejectReason: string | null;
+  verifierMode?: string;
   rustfsObjectKey: string | null;
   previewUrl: string;
   createdAt: string;
@@ -333,6 +334,8 @@ async function ensurePostgresSchema(): Promise<void> {
 
         ALTER TABLE scrapedia.dataset_items
           ADD COLUMN IF NOT EXISTS dataset_version text NOT NULL DEFAULT 'v1';
+        ALTER TABLE scrapedia.dataset_items
+          ADD COLUMN IF NOT EXISTS verifier_mode text NOT NULL DEFAULT 'none';
       `);
     })().catch((err) => {
       schemaInitPromise = null;
@@ -1012,7 +1015,11 @@ export const repo = {
         .where(and(...conditions))
         .orderBy(desc(datasetItems.createdAt))
         .limit(maxLimit);
-      return rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() }));
+      return rows.map((r) => ({
+        ...r,
+        verifierMode: r.verifierMode || 'none',
+        createdAt: r.createdAt.toISOString(),
+      }));
     }
     const store = readLocalStore();
     return store.datasetItems
@@ -1028,6 +1035,7 @@ export const repo = {
         }
         return true;
       })
+      .map((item) => ({ ...item, verifierMode: item.verifierMode || 'none' }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, maxLimit);
   },

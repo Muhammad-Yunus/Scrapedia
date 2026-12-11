@@ -587,7 +587,7 @@ export async function searchImagesBatch(
     searxngEngines?: string;
   }
 ): Promise<SearchCandidate[]> {
-  const mode = crawlOptions?.crawlMode || 'multi_source_web';
+  const mode = crawlOptions?.crawlMode || 'searxng';
   if (mode === 'seed_urls') {
     const allSeed = await extractCandidatesFromSeedUrls(crawlOptions?.seedUrlsText || '');
     const pageSize = 20;
@@ -732,8 +732,9 @@ async function preprocessAndRemapBBox(
 } | null> {
   const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
   const [cx, cy, bw, bh] = bbox;
+  const hasBBox = bw > 0 && bh > 0;
 
-  if (cropMode === 'sam_bbox_crop') {
+  if (cropMode === 'sam_bbox_crop' && hasBBox) {
     const padScale = 1.35;
     const cropW = clamp(Math.round(bw * origW * padScale), 64, origW);
     const cropH = clamp(Math.round(bh * origH * padScale), 64, origH);
@@ -750,7 +751,6 @@ async function preprocessAndRemapBBox(
       .jpeg({ quality: 92 })
       .toBuffer();
 
-    // Map bbox from original image -> extract region -> letterboxed targetW x targetH
     const bx1 = (cx - bw / 2) * origW - left;
     const by1 = (cy - bh / 2) * origH - top;
     const bx2 = (cx + bw / 2) * origW - left;
@@ -779,19 +779,23 @@ async function preprocessAndRemapBBox(
   }
 
   if (cropMode === 'center_crop') {
-    const scale = Math.max(targetW / origW, targetH / origH);
-    const scaledW = origW * scale;
-    const scaledH = origH * scale;
-    const offsetX = (scaledW - targetW) / 2;
-    const offsetY = (scaledH - targetH) / 2;
+    let remapped: [number, number, number, number] = [0, 0, 0, 0];
+    if (hasBBox) {
+      const scale = Math.max(targetW / origW, targetH / origH);
+      const scaledW = origW * scale;
+      const scaledH = origH * scale;
+      const offsetX = (scaledW - targetW) / 2;
+      const offsetY = (scaledH - targetH) / 2;
 
-    const nx1 = clamp(((cx - bw / 2) * scaledW - offsetX) / targetW, 0, 1);
-    const ny1 = clamp(((cy - bh / 2) * scaledH - offsetY) / targetH, 0, 1);
-    const nx2 = clamp(((cx + bw / 2) * scaledW - offsetX) / targetW, 0, 1);
-    const ny2 = clamp(((cy + bh / 2) * scaledH - offsetY) / targetH, 0, 1);
+      const nx1 = clamp(((cx - bw / 2) * scaledW - offsetX) / targetW, 0, 1);
+      const ny1 = clamp(((cy - bh / 2) * scaledH - offsetY) / targetH, 0, 1);
+      const nx2 = clamp(((cx + bw / 2) * scaledW - offsetX) / targetW, 0, 1);
+      const ny2 = clamp(((cy + bh / 2) * scaledH - offsetY) / targetH, 0, 1);
 
-    if (nx2 - nx1 < 0.03 || ny2 - ny1 < 0.03) {
-      return null;
+      if (nx2 - nx1 < 0.03 || ny2 - ny1 < 0.03) {
+        return null;
+      }
+      remapped = [(nx1 + nx2) / 2, (ny1 + ny2) / 2, nx2 - nx1, ny2 - ny1];
     }
 
     const cropped = await sharp(buf)
@@ -804,17 +808,11 @@ async function preprocessAndRemapBBox(
       outputBuffer: cropped,
       width: targetW,
       height: targetH,
-      bbox: [(nx1 + nx2) / 2, (ny1 + ny2) / 2, nx2 - nx1, ny2 - ny1],
+      bbox: remapped,
     };
   }
 
   // Default: YOLO Letterbox Pad (fit inside targetW x targetH with #727272 padding)
-  const scale = Math.min(targetW / origW, targetH / origH);
-  const newW = origW * scale;
-  const newH = origH * scale;
-  const padX = (targetW - newW) / 2;
-  const padY = (targetH - newH) / 2;
-
   const letterboxed = await sharp(buf)
     .rotate()
     .resize(targetW, targetH, {
@@ -823,6 +821,21 @@ async function preprocessAndRemapBBox(
     })
     .jpeg({ quality: 92 })
     .toBuffer();
+
+  if (!hasBBox) {
+    return {
+      outputBuffer: letterboxed,
+      width: targetW,
+      height: targetH,
+      bbox: [0, 0, 0, 0],
+    };
+  }
+
+  const scale = Math.min(targetW / origW, targetH / origH);
+  const newW = origW * scale;
+  const newH = origH * scale;
+  const padX = (targetW - newW) / 2;
+  const padY = (targetH - newH) / 2;
 
   const outCx = (cx * newW + padX) / targetW;
   const outCy = (cy * newH + padY) / targetH;
@@ -1267,7 +1280,7 @@ export async function evaluateCandidate(
   let areaRatio = 0;
   let verifierMode: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none' = 'none';
 
-  if (stageFlags.samEnabled || stageFlags.qualityGateEnabled) {
+  if (stageFlags.samEnabled) {
     if (detectorMode === 'local_python_worker') {
       const localRes = await sharedLocalPythonWorker.verify({
         imageBytes: normalizedJpeg,
@@ -1453,9 +1466,12 @@ export async function evaluateCandidate(
     finalBBox = processed.bbox;
   }
 
-  const finalAreaRatio = Math.round(finalBBox[2] * finalBBox[3] * 1000) / 1000;
+  const finalAreaRatio =
+    verifierMode !== 'none' && finalBBox[2] > 0 && finalBBox[3] > 0
+      ? Math.round(finalBBox[2] * finalBBox[3] * 1000) / 1000
+      : 0;
   const yoloLabel =
-    finalBBox[2] > 0 && finalBBox[3] > 0
+    verifierMode !== 'none' && finalBBox[2] > 0 && finalBBox[3] > 0
       ? `0 ${finalBBox[0].toFixed(6)} ${finalBBox[1].toFixed(6)} ${finalBBox[2].toFixed(6)} ${finalBBox[3].toFixed(6)}\n`
       : '';
 

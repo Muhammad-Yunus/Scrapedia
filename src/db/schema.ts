@@ -106,6 +106,7 @@ export const datasetItems = scrapediaSchema.table('dataset_items', {
   labelClass: text('label_class').notNull(),
   qualityStatus: text('quality_status').notNull(),
   rejectReason: text('reject_reason'),
+  verifierMode: text('verifier_mode').notNull().default('none'),
   rustfsObjectKey: text('rustfs_object_key'),
   previewUrl: text('preview_url').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),

@@ -55,7 +55,7 @@ from botocore.client import Config
 # 1. Pipeline Configuration (Synced from Scrapedia UI)
 # ==========================================
 CONFIG = {
-    "crawl_mode": ${JSON.stringify(params.crawlMode || 'multi_source_web')},
+    "crawl_mode": ${JSON.stringify(params.crawlMode || 'searxng')},
     "searxng_url": os.environ.get("SEARXNG_URL", ${JSON.stringify(params.searxngUrl || '')}),
     "searxng_engines": ${JSON.stringify(params.searxngEngines || '')},
     "search_query": ${JSON.stringify(params.searchQuery)},

@@ -3,6 +3,7 @@ import {
   Crop,
   Download,
   HardDriveUpload,
+  Maximize2,
   Minus,
   Pencil,
   Play,
@@ -41,6 +42,12 @@ interface FlowCanvasProps {
   onSelectEdge: (id: string | null) => void;
   onMoveNode: (id: string, x: number, y: number) => void;
   onAddNode: (kind: NodeKind, x?: number, y?: number, connectFromId?: string) => void;
+  onConnectNodes: (
+    sourceId: string,
+    targetId: string,
+    sourcePort: 'top' | 'right' | 'bottom' | 'left',
+    targetPort: 'top' | 'right' | 'bottom' | 'left'
+  ) => void;
   onRunPipeline: () => void;
   onStopPipeline: () => void;
   onSavePipeline: () => void;
@@ -260,12 +267,18 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onResetLayout,
   onAutoOptimize,
   onToggleLogs,
+  onConnectNodes,
 }) => {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [portMenuNodeId, setPortMenuNodeId] = useState<string | null>(null);
+  const [connectingFrom, setConnectingFrom] = useState<{
+    nodeId: string;
+    port: 'top' | 'right' | 'bottom' | 'left';
+  } | null>(null);
+  const [pointerCanvasPos, setPointerCanvasPos] = useState<{ x: number; y: number } | null>(null);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
@@ -276,6 +289,26 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     origX: number;
     origY: number;
   } | null>(null);
+
+  const clientToCanvas = (clientX: number, clientY: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return {
+      x: (clientX - rect.left - pan.x) / zoom,
+      y: (clientY - rect.top - pan.y) / zoom,
+    };
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setConnectingFrom(null);
+        setPointerCanvasPos(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const nodeMap = useMemo(() => {
     const map = new Map<string, FlowNode>();
@@ -347,6 +380,8 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       onSelectEdge(null);
       setQuickAddOpen(false);
       setPortMenuNodeId(null);
+      setConnectingFrom(null);
+      setPointerCanvasPos(null);
       setIsPanning(true);
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -364,6 +399,9 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (connectingFrom) {
+      setPointerCanvasPos(clientToCanvas(e.clientX, e.clientY));
+    }
     if (!dragRef.current) return;
     const dx = e.clientX - dragRef.current.startClientX;
     const dy = e.clientY - dragRef.current.startClientY;
@@ -399,6 +437,38 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       return;
     }
     zoomAtPoint(zoom + delta, rect.left + rect.width / 2, rect.top + rect.height / 2);
+  };
+
+  const handleFitToCanvas = () => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || nodes.length === 0) {
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of nodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + NODE_SIZE > maxX) maxX = n.x + NODE_SIZE;
+      if (n.y + NODE_SIZE > maxY) maxY = n.y + NODE_SIZE;
+    }
+    const contentW = Math.max(120, maxX - minX);
+    const contentH = Math.max(120, maxY - minY);
+    const padLeft = 80;
+    const padRight = 40;
+    const padTop = 36;
+    const padBottom = 86;
+    const availW = Math.max(160, rect.width - padLeft - padRight);
+    const availH = Math.max(160, rect.height - padTop - padBottom);
+    const nextZoom = Math.min(1.25, Math.max(0.35, Math.floor(Math.min(availW / contentW, availH / contentH) * 100) / 100));
+    const nextPanX = Math.round(padLeft + (availW - contentW * nextZoom) / 2 - minX * nextZoom);
+    const nextPanY = Math.round(padTop + (availH - contentH * nextZoom) / 2 - minY * nextZoom);
+    setZoom(nextZoom);
+    setPan({ x: nextPanX, y: nextPanY });
   };
 
   const quickRailKinds: NodeKind[] = [
@@ -573,6 +643,27 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
               </g>
             );
           })}
+          {connectingFrom && pointerCanvasPos && (() => {
+            const srcNode = nodeMap.get(connectingFrom.nodeId);
+            if (!srcNode) return null;
+            const p1 = getPortPoint(srcNode, connectingFrom.port);
+            return (
+              <g>
+                <line
+                  x1={p1.x}
+                  y1={p1.y}
+                  x2={pointerCanvasPos.x}
+                  y2={pointerCanvasPos.y}
+                  stroke="#0284C7"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                />
+                <circle cx={p1.x} cy={p1.y} r={4} fill="#0284C7" />
+                <circle cx={pointerCanvasPos.x} cy={pointerCanvasPos.y} r={4} fill="#0284C7" opacity={0.7} />
+              </g>
+            );
+          })()}
         </svg>
 
         {/* Squircle Node Cards */}
@@ -604,7 +695,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   origY: node.y,
                 };
               }}
-              className={`pointer-events-auto absolute rounded-[24px] ${style.bg} flex flex-col items-center justify-center px-2.5 text-center cursor-grab active:cursor-grabbing transition-shadow duration-150 shadow-[0_2px_10px_rgba(0,0,0,0.03)] hover:shadow-[0_6px_18px_rgba(0,0,0,0.07)] ${
+              className={`group pointer-events-auto absolute rounded-[24px] ${style.bg} flex flex-col items-center justify-center px-2.5 text-center cursor-grab active:cursor-grabbing transition-shadow duration-150 shadow-[0_2px_10px_rgba(0,0,0,0.03)] hover:shadow-[0_6px_18px_rgba(0,0,0,0.07)] ${
                 isSelected ? style.ring : ''
               } ${
                 isActiveStage
@@ -626,57 +717,125 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                 {node.subtitle}
               </div>
 
-              {/* + port connector to add & link any pipeline module */}
-              {(node.kind === 'image_search' ||
-                node.kind === 'extract_fetch' ||
-                node.kind === 'yolo_pack' ||
-                node.kind === 'rustfs_upload') && (
-                <>
+              {/* 4-Way Interactive Connection Ports (Click or Drag Source->Dest or Dest->Source) */}
+              {(['top', 'right', 'bottom', 'left'] as const).map((port) => {
+                const isOrigin =
+                  connectingFrom?.nodeId === node.id && connectingFrom?.port === port;
+                const isCandidateTarget =
+                  Boolean(connectingFrom) && connectingFrom?.nodeId !== node.id;
+                const posClass =
+                  port === 'top'
+                    ? 'left-1/2 -top-2 -translate-x-1/2'
+                    : port === 'right'
+                      ? '-right-2 top-1/2 -translate-y-1/2'
+                      : port === 'bottom'
+                        ? 'left-1/2 -bottom-2 -translate-x-1/2'
+                        : '-left-2 top-1/2 -translate-y-1/2';
+
+                return (
                   <button
+                    key={port}
                     type="button"
-                    title="Add connected module"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
+                    aria-label={`${node.title} ${port} port`}
+                    title={
+                      isOrigin
+                        ? 'Click empty canvas or Esc to cancel'
+                        : isCandidateTarget
+                          ? `Connect to ${node.title} (${port})`
+                          : `Click or drag from ${port} port to connect`
+                    }
+                    onPointerDown={(e) => {
                       e.stopPropagation();
-                      setPortMenuNodeId((curr) => (curr === node.id ? null : node.id));
+                      if (connectingFrom) {
+                        if (connectingFrom.nodeId === node.id && connectingFrom.port === port) {
+                          setConnectingFrom(null);
+                          setPointerCanvasPos(null);
+                          return;
+                        }
+                        if (connectingFrom.nodeId !== node.id) {
+                          onConnectNodes(
+                            connectingFrom.nodeId,
+                            node.id,
+                            connectingFrom.port,
+                            port
+                          );
+                          setConnectingFrom(null);
+                          setPointerCanvasPos(null);
+                          return;
+                        }
+                      }
+                      setConnectingFrom({ nodeId: node.id, port });
+                      setPointerCanvasPos(clientToCanvas(e.clientX, e.clientY));
+                      setPortMenuNodeId(null);
                     }}
-                    className={`absolute w-4 h-4 rounded-full bg-white border border-black/10 shadow-xs flex items-center justify-center text-[10px] text-zinc-600 hover:text-zinc-950 cursor-pointer ${
-                      node.kind === 'image_search'
-                        ? '-left-2 top-1/2 -translate-y-1/2'
-                        : node.kind === 'extract_fetch'
-                        ? 'left-1/2 -top-2 -translate-x-1/2'
-                        : 'left-1/2 -bottom-2 -translate-x-1/2'
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      if (connectingFrom && connectingFrom.nodeId !== node.id) {
+                        onConnectNodes(
+                          connectingFrom.nodeId,
+                          node.id,
+                          connectingFrom.port,
+                          port
+                        );
+                        setConnectingFrom(null);
+                        setPointerCanvasPos(null);
+                      }
+                    }}
+                    className={`absolute ${posClass} w-3.5 h-3.5 rounded-full border transition-all cursor-crosshair z-20 ${
+                      isOrigin
+                        ? 'bg-[#0284C7] border-white ring-2 ring-[#0284C7]/50 scale-125 opacity-100'
+                        : isCandidateTarget
+                          ? 'bg-white border-[#0284C7] hover:bg-[#0284C7] hover:scale-125 opacity-100 shadow-xs'
+                          : isSelected
+                            ? 'bg-white border-zinc-500 opacity-100 hover:border-[#0284C7] hover:scale-125'
+                            : 'bg-white border-zinc-400 opacity-0 group-hover:opacity-100 hover:border-[#0284C7] hover:scale-125'
                     }`}
-                  >
-                    +
-                  </button>
-                  {portMenuNodeId === node.id && (
-                    <div
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => e.stopPropagation()}
-                      className="absolute left-full top-0 ml-2 w-48 bg-white rounded-2xl shadow-[0_12px_32px_rgba(0,0,0,0.14)] border border-black/[0.08] p-1.5 z-40 text-left"
+                  />
+                );
+              })}
+
+              {/* Quick-add connected child node menu badge on top-right corner */}
+              <button
+                type="button"
+                title="Add connected module"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPortMenuNodeId((curr) => (curr === node.id ? null : node.id));
+                }}
+                className={`absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-white border border-black/15 shadow-xs flex items-center justify-center text-[10px] font-semibold text-zinc-700 hover:text-zinc-950 cursor-pointer z-20 transition-opacity ${
+                  isSelected || portMenuNodeId === node.id
+                    ? 'opacity-100'
+                    : 'opacity-0 group-hover:opacity-100'
+                }`}
+              >
+                +
+              </button>
+              {portMenuNodeId === node.id && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute left-full top-0 ml-2 w-48 bg-white rounded-2xl shadow-[0_12px_32px_rgba(0,0,0,0.14)] border border-black/[0.08] p-1.5 z-40 text-left"
+                >
+                  {MODULE_CATALOG.map((item) => (
+                    <button
+                      key={item.kind}
+                      type="button"
+                      onClick={() => {
+                        onAddNode(item.kind, node.x + 150, node.y + 40, node.id);
+                        setPortMenuNodeId(null);
+                      }}
+                      className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-100 transition-colors cursor-pointer"
                     >
-                      {MODULE_CATALOG.map((item) => (
-                        <button
-                          key={item.kind}
-                          type="button"
-                          onClick={() => {
-                            onAddNode(item.kind, node.x + 150, node.y + 40, node.id);
-                            setPortMenuNodeId(null);
-                          }}
-                          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-100 transition-colors cursor-pointer"
-                        >
-                          <span className="w-5 h-5 rounded-md bg-zinc-100 flex items-center justify-center text-zinc-800 shrink-0">
-                            {renderNodeIcon(item.kind, 'w-3 h-3')}
-                          </span>
-                          <span className="text-[11.5px] font-medium text-zinc-900 truncate">
-                            {item.title}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </>
+                      <span className="w-5 h-5 rounded-md bg-zinc-100 flex items-center justify-center text-zinc-800 shrink-0">
+                        {renderNodeIcon(item.kind, 'w-3 h-3')}
+                      </span>
+                      <span className="text-[11.5px] font-medium text-zinc-900 truncate">
+                        {item.title}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           );
@@ -761,14 +920,24 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         </button>
       </div>
 
-      {/* Bottom-Right: Zoom Out / Zoom In Buttons (matches reference image 1:1) */}
+      {/* Bottom-Right: Fit to Canvas + Zoom Out / Zoom In Buttons */}
       <div
         className="absolute bottom-5 right-5 z-20 flex items-center gap-2"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <button
           type="button"
+          title="Fit to canvas"
+          aria-label="Fit to canvas"
+          onClick={handleFitToCanvas}
+          className="w-10 h-10 rounded-full bg-[#F4F5F6] hover:bg-white text-zinc-700 shadow-[0_2px_8px_rgba(0,0,0,0.05)] border border-black/[0.04] flex items-center justify-center transition-colors cursor-pointer"
+        >
+          <Maximize2 className="w-4 h-4" strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
           title={`Zoom out (${Math.round(zoom * 100)}%)`}
+          aria-label="Zoom out"
           onClick={() => handleZoomStep(-0.12)}
           className="w-10 h-10 rounded-full bg-[#F4F5F6] hover:bg-white text-zinc-700 shadow-[0_2px_8px_rgba(0,0,0,0.05)] border border-black/[0.04] flex items-center justify-center transition-colors cursor-pointer"
         >
@@ -777,6 +946,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         <button
           type="button"
           title={`Zoom in (${Math.round(zoom * 100)}%)`}
+          aria-label="Zoom in"
           onClick={() => handleZoomStep(0.12)}
           className="w-10 h-10 rounded-full bg-[#F4F5F6] hover:bg-white text-zinc-700 shadow-[0_2px_8px_rgba(0,0,0,0.05)] border border-black/[0.04] flex items-center justify-center transition-colors cursor-pointer"
         >

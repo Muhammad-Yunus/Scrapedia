@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Crop,
   Download,
   HardDriveUpload,
@@ -8,6 +10,7 @@ import {
   Maximize2,
   Minus,
   Pencil,
+  Pin,
   Play,
   Plus,
   Repeat,
@@ -18,9 +21,11 @@ import {
   Settings,
   ShieldCheck,
   Square,
+  StickyNote,
   Tag,
   Terminal,
   Wand2,
+  X,
 } from 'lucide-react';
 import { MODULE_CATALOG } from '../data/defaultPipeline';
 import {
@@ -283,10 +288,80 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
     port: 'top' | 'right' | 'bottom' | 'left';
   } | null>(null);
   const [pointerCanvasPos, setPointerCanvasPos] = useState<{ x: number; y: number } | null>(null);
+  const [commentVisible, setCommentVisible] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('scrapedia_comment_visible');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [commentCollapsed, setCommentCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('scrapedia_comment_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [commentDocked, setCommentDocked] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('scrapedia_comment_docked');
+      if (saved !== null) return saved === 'true';
+      return typeof window !== 'undefined' && window.innerWidth < 1024;
+    } catch {
+      return false;
+    }
+  });
+  const [commentPos, setCommentPos] = useState<{ x: number; y: number }>(() => {
+    try {
+      const raw = localStorage.getItem('scrapedia_comment_pos');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { x?: number; y?: number };
+        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          return { x: parsed.x, y: parsed.y };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { x: 585, y: 66 };
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('scrapedia_comment_visible', String(commentVisible));
+    } catch {
+      // ignore
+    }
+  }, [commentVisible]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('scrapedia_comment_collapsed', String(commentCollapsed));
+    } catch {
+      // ignore
+    }
+  }, [commentCollapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('scrapedia_comment_docked', String(commentDocked));
+    } catch {
+      // ignore
+    }
+  }, [commentDocked]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('scrapedia_comment_pos', JSON.stringify(commentPos));
+    } catch {
+      // ignore
+    }
+  }, [commentPos]);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
-    type: 'node' | 'pan';
+    type: 'node' | 'pan' | 'comment';
     nodeId?: string;
     startClientX: number;
     startClientY: number;
@@ -417,6 +492,11 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
         Math.round(dragRef.current.origX + dx / zoom),
         Math.round(dragRef.current.origY + dy / zoom)
       );
+    } else if (dragRef.current.type === 'comment') {
+      setCommentPos({
+        x: Math.round(dragRef.current.origX + dx / zoom),
+        y: Math.round(dragRef.current.origY + dy / zoom),
+      });
     }
   };
 
@@ -554,6 +634,107 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             </button>
           );
         })}
+      </div>
+
+      {/* Top-Right Empty Corner: Flow Guide Toggle & Optional Docked Comment Block */}
+      <div
+        className="absolute top-4 right-4 z-20 flex flex-col items-end gap-2 max-w-[calc(100%-5.5rem)]"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {(!commentVisible || commentDocked) && (
+          <button
+            type="button"
+            onClick={() => {
+              if (!commentVisible) {
+                setCommentVisible(true);
+                setCommentCollapsed(false);
+              } else {
+                setCommentVisible(false);
+              }
+            }}
+            className="h-9 px-3 rounded-full bg-white/95 hover:bg-white shadow-[0_2px_10px_rgba(0,0,0,0.06)] border border-black/[0.06] flex items-center gap-1.5 text-[12px] font-medium text-zinc-800 transition-all cursor-pointer"
+          >
+            <StickyNote className="w-3.5 h-3.5 text-amber-600 shrink-0" strokeWidth={2} />
+            <span>{commentVisible ? 'Sembunyikan Info Flow' : 'Flow Guide & Rules'}</span>
+          </button>
+        )}
+
+        {commentVisible && commentDocked && (
+          <div
+            onWheel={(e) => e.stopPropagation()}
+            className="w-[300px] sm:w-[320px] max-w-full bg-[#FAF8F2]/95 backdrop-blur-sm rounded-[20px] border border-black/[0.08] shadow-[0_8px_24px_rgba(0,0,0,0.08)] text-left overflow-hidden select-text"
+          >
+            <div className="px-3.5 py-2.5 bg-[#F3EFE4]/90 border-b border-black/[0.06] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <StickyNote className="w-3.5 h-3.5 text-amber-700 shrink-0" strokeWidth={2} />
+                <span className="text-[12px] font-semibold text-zinc-900 truncate">
+                  Flow Guide &amp; Aturan Pipeline
+                </span>
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  title="Tempel di samping block canvas"
+                  onClick={() => setCommentDocked(false)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  <Pin className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  title={commentCollapsed ? 'Perluas catatan' : 'Ciutkan catatan'}
+                  onClick={() => setCommentCollapsed((v) => !v)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  {commentCollapsed ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  title="Tutup catatan"
+                  onClick={() => setCommentVisible(false)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            {!commentCollapsed && (
+              <div className="p-3.5 space-y-2.5 text-[11px] leading-[1.45] text-zinc-700 max-h-[55vh] overflow-y-auto scrapedia-scroll">
+                <div>
+                  <div className="font-semibold text-zinc-900 mb-1">General Flow Pipeline</div>
+                  <p className="text-zinc-600">
+                    <span className="font-medium text-zinc-800">Image Search</span> (cari kandidat) →{' '}
+                    <span className="font-medium text-zinc-800">Extract &amp; Fetch</span> (unduh &amp; dedup) →{' '}
+                    <span className="font-medium text-zinc-800">OpenCV Crop</span> (blur &amp; resize) →{' '}
+                    <span className="font-medium text-zinc-800">SAM 3.1 Detect</span> (segmentasi objek) →{' '}
+                    <span className="font-medium text-zinc-800">Quality Gate</span> (filter skor &amp; area) →{' '}
+                    <span className="font-medium text-zinc-800">Loop Strategy</span> (ulang hingga target) →{' '}
+                    <span className="font-medium text-zinc-800">YOLO Labels &amp; RustFS Store</span> (ekspor &amp; unggah).
+                  </p>
+                </div>
+                <div className="pt-2 border-t border-black/[0.06] space-y-1">
+                  <div className="font-semibold text-zinc-900">Aturan Wiring &amp; Eksekusi</div>
+                  <ul className="space-y-1 text-zinc-600 list-disc pl-3.5">
+                    <li>
+                      <strong className="text-zinc-800">Port bebas, panah berarah:</strong> 4 sisi port bebas disambung, tetapi arah aliran tetap mengikuti ujung panah (bisa dibalik di inspektor garis).
+                    </li>
+                    <li>
+                      <strong className="text-zinc-800">Trigger wajib:</strong> harus ada{' '}
+                      <em>Image Search</em> yang terhubung searah panah ke <em>Extract &amp; Fetch</em>; jika putus atau terbalik, run ditolak.
+                    </li>
+                    <li>
+                      <strong className="text-zinc-800">Tahap lain fleksibel:</strong> node lain aktif otomatis selama masih terjangkau dari <em>Image Search</em> searah panah; backend menjalankan urutan eksekusi standar.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Transformed Canvas Layer (Edges + Nodes) */}
@@ -844,6 +1025,106 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
             </div>
           );
         })}
+
+        {/* Canvas Block Comment (beside Extract & Fetch in empty space; draggable & collapsible) */}
+        {commentVisible && !commentDocked && (
+          <div
+            style={{
+              left: commentPos.x,
+              top: commentPos.y,
+              width: 304,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            className="pointer-events-auto absolute bg-[#FAF8F2]/95 backdrop-blur-xs rounded-[20px] border border-black/[0.08] shadow-[0_6px_22px_rgba(0,0,0,0.06)] text-left overflow-hidden select-text z-10"
+          >
+            <div
+              onPointerDown={(e) => {
+                if (e.button === 1) return;
+                e.stopPropagation();
+                dragRef.current = {
+                  type: 'comment',
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  origX: commentPos.x,
+                  origY: commentPos.y,
+                };
+              }}
+              className="px-3.5 py-2.5 bg-[#F3EFE4]/90 border-b border-black/[0.06] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <StickyNote className="w-3.5 h-3.5 text-amber-700 shrink-0" strokeWidth={2} />
+                <span className="text-[12px] font-semibold text-zinc-900 truncate">
+                  Flow Guide &amp; Aturan Flow
+                </span>
+              </div>
+              <div
+                className="flex items-center gap-0.5 shrink-0"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  title="Sematkan di pojok kanan atas"
+                  onClick={() => setCommentDocked(true)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  <Pin className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  title={commentCollapsed ? 'Perluas catatan' : 'Ciutkan catatan'}
+                  onClick={() => setCommentCollapsed((v) => !v)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  {commentCollapsed ? (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  title="Sembunyikan catatan"
+                  onClick={() => setCommentVisible(false)}
+                  className="p-1 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {!commentCollapsed && (
+              <div className="p-3.5 space-y-2 text-[10.8px] leading-[1.42] text-zinc-700">
+                <div>
+                  <div className="font-semibold text-zinc-900 mb-0.5">General Flow</div>
+                  <p className="text-zinc-600">
+                    <span className="font-medium text-zinc-800">Image Search</span> →{' '}
+                    <span className="font-medium text-zinc-800">Extract &amp; Fetch</span> →{' '}
+                    <span className="font-medium text-zinc-800">OpenCV Crop</span> →{' '}
+                    <span className="font-medium text-zinc-800">SAM 3.1 Detect</span> →{' '}
+                    <span className="font-medium text-zinc-800">Quality Gate</span> →{' '}
+                    <span className="font-medium text-zinc-800">Loop Strategy</span> →{' '}
+                    <span className="font-medium text-zinc-800">YOLO Labels &amp; RustFS Store</span>
+                  </p>
+                </div>
+                <div className="pt-2 border-t border-black/[0.06] space-y-1">
+                  <div className="font-semibold text-zinc-900">Aturan Flow &amp; Wiring</div>
+                  <ul className="space-y-1 text-zinc-600 list-disc pl-3.5">
+                    <li>
+                      <strong className="text-zinc-800">Port bebas, panah berarah:</strong> 4 sisi port bebas disambung, tetapi garis punya arah (<span className="font-mono">source → target</span>).
+                    </li>
+                    <li>
+                      <strong className="text-zinc-800">Trigger wajib:</strong> <em>Image Search</em> harus terhubung searah panah ke <em>Extract &amp; Fetch</em> (putus/terbalik ditolak).
+                    </li>
+                    <li>
+                      <strong className="text-zinc-800">Urutan lain fleksibel:</strong> node lain aktif otomatis bila terjangkau dari <em>Image Search</em>; eksekusi backend tetap berjalan sesuai urutan standar.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bottom-Left: Run Once Pill (matches reference image 1:1) */}
@@ -921,6 +1202,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
           onClick={() => {
             setZoom(1);
             setPan({ x: 0, y: 0 });
+            setCommentPos({ x: 585, y: 66 });
             onResetLayout();
           }}
           className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"

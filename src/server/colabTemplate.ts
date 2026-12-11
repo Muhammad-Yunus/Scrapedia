@@ -93,9 +93,7 @@ def resolve_sam_model_name(raw_name: str) -> str:
     }
     name = legacy.get(raw_name, raw_name or "auto")
     if name == "auto":
-        if (DEVICE == "cuda" and VRAM_GB >= 4.0) or DEVICE == "mps":
-            return "sam2.1_l.pt"
-        return "sam2.1_t.pt"
+        return "sam3.1_multiplex.pt"
     return name
 
 ACTIVE_SAM_MODEL = resolve_sam_model_name(CONFIG["sam_model"])
@@ -117,12 +115,23 @@ if CONFIG["hf_token"]:
 def load_sam_runtime():
     is_sam3 = "sam3" in ACTIVE_SAM_MODEL
     if is_sam3:
+        weights_path = ACTIVE_SAM_MODEL
+        if not os.path.exists(weights_path):
+            repo_id = "facebook/sam3.1" if ACTIVE_SAM_MODEL == "sam3.1_multiplex.pt" else "facebook/sam3"
+            tok = (CONFIG["hf_token"] or os.environ.get("HF_TOKEN") or "").strip()
+            if not tok:
+                raise RuntimeError(
+                    f"HF_TOKEN tidak terdeteksi! Model wajib {ACTIVE_SAM_MODEL} membutuhkan HF_TOKEN dengan akses gated {repo_id}."
+                )
+            from huggingface_hub import hf_hub_download
+            weights_path = hf_hub_download(repo_id=repo_id, filename=ACTIVE_SAM_MODEL, token=tok)
         from ultralytics.models.sam import SAM3SemanticPredictor
         overrides = {
             "conf": min(float(CONFIG["sam_confidence_threshold"]), 0.25),
             "task": "segment",
             "mode": "predict",
-            "model": ACTIVE_SAM_MODEL,
+            "imgsz": 1008,
+            "model": weights_path,
             "half": (DEVICE == "cuda"),
             "save": False,
             "verbose": False,

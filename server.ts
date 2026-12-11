@@ -836,9 +836,41 @@ async function startServer() {
             params.hfToken
           );
           if (!localHealth.ok) {
+            if (localHealth.message.includes('HF_TOKEN')) {
+              throw new Error(localHealth.message);
+            }
             throw new Error(
               `${localHealth.message} Run the full Scrapedia app inside Google Colab GPU, or switch Detector Engine to Remote Colab Worker URL / Gemini Vision.`
             );
+          }
+          if (
+            localHealth.resolvedModel?.includes('sam3') &&
+            !localHealth.weightsCached
+          ) {
+            const hfCheck = await checkHuggingFaceSamStatus(params.hfToken);
+            const targetRepo =
+              localHealth.resolvedModel === 'sam3.pt' ? 'facebook/sam3' : 'facebook/sam3.1';
+            const repoEntry = hfCheck.repos.find((r) => r.repo === targetRepo);
+            if (!hfCheck.tokenProvided) {
+              throw new Error(
+                `HF_TOKEN tidak terdeteksi! Model wajib SAM 3.1 (${localHealth.resolvedModel}) membutuhkan HF_TOKEN dengan akses repo gated ${targetRepo}.`
+              );
+            }
+            if (!hfCheck.tokenValid) {
+              throw new Error(
+                `HF_TOKEN tidak valid atau kedaluwarsa di Hugging Face (${hfCheck.summary}).`
+              );
+            }
+            if (
+              repoEntry &&
+              repoEntry.reachable &&
+              !repoEntry.accessGranted &&
+              repoEntry.statusCode !== 404
+            ) {
+              throw new Error(
+                `HF_TOKEN terdeteksi (${hfCheck.username || 'authenticated'}), tetapi akses gated repo ${targetRepo} belum disetujui (${repoEntry.note}).`
+              );
+            }
           }
           pushLog(localHealth.message);
         } else if (detectorMode === 'colab_sam3_cuda') {

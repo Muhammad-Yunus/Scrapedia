@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Crop,
   Download,
   HardDriveUpload,
+  Loader2,
   Maximize2,
   Minus,
   Pencil,
@@ -51,6 +53,7 @@ interface FlowCanvasProps {
   onRunPipeline: () => void;
   onStopPipeline: () => void;
   onSavePipeline: () => void;
+  saveStatus?: 'idle' | 'saving' | 'saved';
   onOpenStrategySettings: () => void;
   onResetLayout: () => void;
   onAutoOptimize: () => void;
@@ -263,6 +266,7 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
   onRunPipeline,
   onStopPipeline,
   onSavePipeline,
+  saveStatus = 'idle',
   onOpenStrategySettings,
   onResetLayout,
   onAutoOptimize,
@@ -872,11 +876,36 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
       >
         <button
           type="button"
-          title="Save Project Flow"
+          title={
+            saveStatus === 'saving'
+              ? 'Saving project flow...'
+              : saveStatus === 'saved'
+                ? 'Project flow saved'
+                : 'Save Project Flow'
+          }
+          disabled={saveStatus === 'saving'}
           onClick={onSavePipeline}
-          className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04] transition-colors cursor-pointer"
+          className={`h-9 rounded-full flex items-center justify-center gap-1.5 transition-all duration-150 active:scale-90 cursor-pointer disabled:opacity-70 ${
+            saveStatus === 'saved'
+              ? 'px-3 bg-emerald-600 text-white shadow-sm'
+              : saveStatus === 'saving'
+                ? 'px-3 bg-zinc-900 text-white'
+                : 'w-9 text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04]'
+          }`}
         >
-          <Save className="w-4 h-4" strokeWidth={1.8} />
+          {saveStatus === 'saving' ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span className="text-[11.5px] font-medium">Saving</span>
+            </>
+          ) : saveStatus === 'saved' ? (
+            <>
+              <Check className="w-3.5 h-3.5" strokeWidth={2.4} />
+              <span className="text-[11.5px] font-medium">Saved</span>
+            </>
+          ) : (
+            <Save className="w-4 h-4" strokeWidth={1.8} />
+          )}
         </button>
         <button
           type="button"

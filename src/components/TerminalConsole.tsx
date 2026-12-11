@@ -1,7 +1,9 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Images,
   Maximize2,
   Minimize2,
@@ -67,12 +69,36 @@ export const TerminalConsole: React.FC<TerminalConsoleProps> = ({
   onOpenGallery,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (scrollRef.current && (mode === 'normal' || mode === 'expanded')) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [logs, mode]);
+
+  const handleCopyLogs = async () => {
+    if (logs.length === 0) return;
+    const text = logs.join('\n');
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore copy failure
+    }
+  };
 
   if (mode === 'closed') return null;
 
@@ -150,6 +176,20 @@ export const TerminalConsole: React.FC<TerminalConsoleProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleCopyLogs()}
+              disabled={logs.length === 0}
+              title="Copy execution logs"
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                copied
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+              }`}
+            >
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{copied ? 'Copied' : 'Copy'}</span>
+            </button>
             <button
               type="button"
               onClick={onOpenGallery}

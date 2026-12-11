@@ -691,7 +691,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                           className="w-full bg-white rounded-xl px-2.5 py-2 text-[12px] font-mono border border-black/[0.06]"
                         >
                           <option value="auto">
-                            auto (sam2.1_l.pt on VRAM ≥ 4GB / MPS; ~2–4 GB VRAM)
+                            auto (Wajib SAM 3.1 · sam3.1_multiplex.pt · butuh HF_TOKEN)
                           </option>
                           <option value="sam3.1_multiplex.pt">
                             sam3.1_multiplex.pt (SAM 3.1 Ultralytics · Multiplex)
@@ -700,29 +700,29 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                             sam3.pt (SAM 3 Promptable Concept Segmentation)
                           </option>
                           <option value="sam2.1_l.pt">
-                            sam2.1_l.pt (SAM 2.1 Large · No HF Token)
+                            sam2.1_l.pt (SAM 2.1 Large · Manual · No HF Token)
                           </option>
                           <option value="sam2.1_b.pt">
-                            sam2.1_b.pt (SAM 2.1 Base+ · Fast)
+                            sam2.1_b.pt (SAM 2.1 Base+ · Manual · Fast)
                           </option>
                           <option value="sam2.1_t.pt">
-                            sam2.1_t.pt (SAM 2.1 Tiny · Low VRAM)
+                            sam2.1_t.pt (SAM 2.1 Tiny · Manual · Low VRAM)
                           </option>
                         </select>
                         <p className="mt-1.5 text-[10.5px] text-zinc-500 leading-relaxed">
-                          SAM 3 (FP16 ~4 GB VRAM, muat di Colab T4 15GB &amp; GPU ≥ 6GB) menjalankan Promptable Concept Segmentation langsung dari prompt kelas. SAM 2.1 Large (~2–4 GB VRAM) berjalan tanpa token HF.
+                          Mode <strong>auto</strong> wajib memakai <strong>SAM 3.1</strong> (<code>sam3.1_multiplex.pt</code>). Jika <code>HF_TOKEN</code> tidak terdeteksi atau akses <code>facebook/sam3.1</code> belum disetujui, eksekusi akan langsung berhenti dengan error.
                         </p>
                       </div>
 
                       <div>
                         <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
-                          HF_TOKEN (Optional · Required for Gated SAM 3)
+                          HF_TOKEN (Wajib untuk SAM 3.1 / SAM 3)
                         </label>
                         <div className="space-y-1.5">
                           <input
                             type="password"
                             autoComplete="off"
-                            placeholder="hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)"
+                            placeholder="hf_... (wajib untuk facebook/sam3.1 & sam3.1_multiplex.pt)"
                             value={selectedNode.config.hfToken || ''}
                             onChange={(e) => {
                               setHfStatus(null);

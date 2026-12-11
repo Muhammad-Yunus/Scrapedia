@@ -16,6 +16,7 @@ export interface LocalPythonHealthResult {
   ultralyticsInstalled?: boolean;
   sam3PackageInstalled?: boolean;
   hfTokenEnvPresent?: boolean;
+  weightsCached?: boolean;
 }
 
 export interface LocalPythonVerifyResult {
@@ -120,6 +121,7 @@ export async function checkLocalPythonEnvironment(
               message?: string;
               resolvedModel?: string;
               hfTokenEnvPresent?: boolean;
+              weightsCached?: boolean;
               hardware?: {
                 device?: string;
                 gpuName?: string | null;
@@ -140,6 +142,7 @@ export async function checkLocalPythonEnvironment(
               ultralyticsInstalled: parsed.hardware?.ultralyticsInstalled,
               sam3PackageInstalled: parsed.hardware?.sam3PackageInstalled,
               hfTokenEnvPresent: parsed.hfTokenEnvPresent,
+              weightsCached: parsed.weightsCached,
             });
             return;
           } catch {
@@ -401,15 +404,28 @@ export async function checkHuggingFaceSamStatus(hfToken?: string): Promise<{
         gated = meta.gated ?? false;
       }
 
-      // Check gated file access on config.json
+      // Check gated file access on actual checkpoint weight file
+      const targetWeightFile =
+        repo === 'facebook/sam3.1' ? 'sam3.1_multiplex.pt' : 'sam3.pt';
       const fCtrl = new AbortController();
       const fTimer = setTimeout(() => fCtrl.abort(), 7000);
-      const fileResp = await fetch(`https://huggingface.co/${repo}/resolve/main/config.json`, {
-        method: 'HEAD',
-        headers,
-        redirect: 'manual',
-        signal: fCtrl.signal,
-      });
+      let fileResp = await fetch(
+        `https://huggingface.co/${repo}/resolve/main/${targetWeightFile}`,
+        {
+          method: 'HEAD',
+          headers,
+          redirect: 'manual',
+          signal: fCtrl.signal,
+        }
+      );
+      if (fileResp.status === 404) {
+        fileResp = await fetch(`https://huggingface.co/${repo}/resolve/main/config.json`, {
+          method: 'HEAD',
+          headers,
+          redirect: 'manual',
+          signal: fCtrl.signal,
+        });
+      }
       clearTimeout(fTimer);
 
       const statusCode = fileResp.status;

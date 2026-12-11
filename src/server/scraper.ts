@@ -1290,9 +1290,37 @@ export async function evaluateCandidate(
     // Continue if dHash fails on edge format
   }
 
-  // Real 2D Laplacian blur check
-  const blurScore = await computeLaplacianBlurVariance(downloadedBuffer);
-  if (stageFlags.preprocessEnabled && blurScore < params.blurThreshold) {
+  // Real 2D Laplacian blur check + JPEG normalization (safe against unsupported codecs like HEIC/HEVC)
+  let blurScore = 0;
+  let normalizedJpeg: Buffer;
+  try {
+    blurScore = await computeLaplacianBlurVariance(downloadedBuffer);
+    if (stageFlags.preprocessEnabled && blurScore < params.blurThreshold) {
+      return {
+        sourceUrl: candidate.url,
+        sourceDomain: candidate.domain,
+        previewUrl: candidate.thumbUrl,
+        filename: safeName,
+        width: origW,
+        height: origH,
+        blurScore,
+        samScore: 0,
+        samMaskAreaRatio: 0,
+        bbox: [0, 0, 0, 0],
+        labelClass: params.targetClass,
+        qualityStatus: 'rejected',
+        rejectReason: `laplacian_blur_failed (${blurScore} < ${params.blurThreshold})`,
+        verifierMode: 'none',
+        buffer: null,
+        yoloLabel: '',
+      };
+    }
+
+    normalizedJpeg = await sharp(downloadedBuffer)
+      .rotate()
+      .jpeg({ quality: 92 })
+      .toBuffer();
+  } catch {
     return {
       sourceUrl: candidate.url,
       sourceDomain: candidate.domain,
@@ -1300,24 +1328,18 @@ export async function evaluateCandidate(
       filename: safeName,
       width: origW,
       height: origH,
-      blurScore,
+      blurScore: 0,
       samScore: 0,
       samMaskAreaRatio: 0,
       bbox: [0, 0, 0, 0],
       labelClass: params.targetClass,
       qualityStatus: 'rejected',
-      rejectReason: `laplacian_blur_failed (${blurScore} < ${params.blurThreshold})`,
+      rejectReason: 'unsupported_image_codec',
       verifierMode: 'none',
       buffer: null,
       yoloLabel: '',
     };
   }
-
-  // Normalized JPEG buffer for detector inference
-  const normalizedJpeg = await sharp(downloadedBuffer)
-    .rotate()
-    .jpeg({ quality: 92 })
-    .toBuffer();
 
   const detectorMode = params.detectorMode || 'local_python_worker';
   let rawBBox: [number, number, number, number] = [0, 0, 0, 0];

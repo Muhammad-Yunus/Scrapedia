@@ -99,6 +99,8 @@ export default function App() {
   const [metrics, setMetrics] = useState<RunMetrics>(INITIAL_METRICS);
   const [logs, setLogs] = useState<string[]>([]);
   const [terminalMode, setTerminalMode] = useState<TerminalPanelMode>('closed');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const saveResetTimerRef = useRef<number | null>(null);
 
   // Project-scoped gallery state
   const [galleryProject, setGalleryProject] = useState<{
@@ -650,6 +652,12 @@ export default function App() {
       setAuthModalOpen(true);
       return;
     }
+    if (saveStatus === 'saving') return;
+    if (saveResetTimerRef.current) {
+      window.clearTimeout(saveResetTimerRef.current);
+      saveResetTimerRef.current = null;
+    }
+    setSaveStatus('saving');
     try {
       const resp = await fetch('/api/pipelines', {
         method: 'POST',
@@ -672,13 +680,19 @@ export default function App() {
       });
       const data = (await resp.json()) as { pipeline?: PipelineSummary; error?: string };
       if (!resp.ok || !data.pipeline) {
+        setSaveStatus('idle');
         notify(data.error || 'Could not save project flow.');
         return;
       }
       setPipelineId(data.pipeline.id);
       await refreshUserData(authToken);
+      setSaveStatus('saved');
+      saveResetTimerRef.current = window.setTimeout(() => {
+        setSaveStatus('idle');
+      }, 2400);
       notify(`Saved "${data.pipeline.name}" (${data.pipeline.activeVersion}).`);
     } catch {
+      setSaveStatus('idle');
       notify('Failed to save project flow.');
     }
   };
@@ -1208,6 +1222,7 @@ export default function App() {
                   onRunPipeline={handleRunPipeline}
                   onStopPipeline={handleStopPipeline}
                   onSavePipeline={handleSavePipeline}
+                  saveStatus={saveStatus}
                   onOpenStrategySettings={() => {
                     const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
                     if (loopNode) {
@@ -1273,7 +1288,7 @@ export default function App() {
 
         {/* Quiet Floating Feedback Toast */}
         {toast && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-40 bg-[#141517] text-white text-[12.5px] font-medium px-4 py-2 rounded-full shadow-lg">
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-[#141517] text-white text-[12.5px] font-medium px-4 py-2 rounded-full shadow-xl border border-white/10 pointer-events-none">
             {toast}
           </div>
         )}

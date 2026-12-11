@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,7 +44,11 @@ engines:
 
 function ensureSettingsFile(): void {
   if (!fs.existsSync(SETTINGS_FILE) && fs.existsSync(SEARXNG_DIR)) {
-    fs.writeFileSync(SETTINGS_FILE, DEFAULT_SETTINGS_YML, 'utf8');
+    const content = DEFAULT_SETTINGS_YML.replace(
+      'scrapedia-runtime-replaced',
+      getRuntimeSecret()
+    );
+    fs.writeFileSync(SETTINGS_FILE, content, 'utf8');
   }
 }
 
@@ -129,6 +133,28 @@ export async function ensureLocalSearxngRunning(): Promise<{
   }
 
   startingPromise = (async () => {
+    const recentLogs: string[] = [];
+    const pushLog = (chunk: Buffer) => {
+      const lines = chunk
+        .toString('utf8')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        if (line.includes('not a git repository')) continue;
+        recentLogs.push(line);
+        if (recentLogs.length > 25) recentLogs.shift();
+        if (
+          line.includes('ERROR:') ||
+          line.includes('Traceback') ||
+          line.includes('Error:') ||
+          line.includes('Exception')
+        ) {
+          console.warn('[local-searxng]', line);
+        }
+      }
+    };
+
     try {
       if (!childProc || childProc.killed || childProc.exitCode !== null) {
         childProc = spawn(VENV_PYTHON, ['-m', 'searx.webapp'], {
@@ -145,19 +171,20 @@ export async function ensureLocalSearxngRunning(): Promise<{
           stdio: ['ignore', 'pipe', 'pipe'],
         });
 
-        childProc.on('exit', () => {
-          childProc = null;
-        });
+        childProc.stdout?.on('data', pushLog);
+        childProc.stderr?.on('data', pushLog);
 
-        childProc.stderr?.on('data', (chunk: Buffer) => {
-          const line = chunk.toString('utf8').trim();
-          if (line && line.includes('ERROR:searx:') && !line.includes('not a git repository')) {
-            console.warn('[local-searxng]', line);
+        childProc.on('exit', (code) => {
+          if (code !== null && code !== 0 && recentLogs.length > 0) {
+            console.warn(
+              `[local-searxng] exited with code ${code}: ${recentLogs.slice(-5).join(' | ')}`
+            );
           }
+          childProc = null;
         });
       }
 
-      const deadline = Date.now() + 18_000;
+      const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
         if (await probeHttpAlive()) {
           return {
@@ -169,13 +196,16 @@ export async function ensureLocalSearxngRunning(): Promise<{
         if (!childProc || childProc.exitCode !== null) {
           break;
         }
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 400));
       }
 
+      const tail = recentLogs.slice(-4).join(' | ');
       return {
         ok: false,
         url: LOCAL_SEARXNG_URL,
-        message: 'Timed out waiting for local sandbox SearXNG to listen on 127.0.0.1:8888.',
+        message: tail
+          ? `Local SearXNG failed to start: ${tail}`
+          : 'Timed out waiting for local sandbox SearXNG to listen on 127.0.0.1:8888.',
       };
     } finally {
       startingPromise = null;

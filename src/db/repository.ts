@@ -50,6 +50,7 @@ export interface PipelineRecord {
     total: number;
     passed: number;
     rejected: number;
+    review?: number;
     uploaded: number;
   };
   createdAt: string;
@@ -96,6 +97,7 @@ export interface DatasetItemRecord {
   qualityStatus: string;
   rejectReason: string | null;
   verifierMode?: string;
+  splitGroup?: string | null;
   rustfsObjectKey: string | null;
   previewUrl: string;
   createdAt: string;
@@ -336,6 +338,8 @@ async function ensurePostgresSchema(): Promise<void> {
           ADD COLUMN IF NOT EXISTS dataset_version text NOT NULL DEFAULT 'v1';
         ALTER TABLE scrapedia.dataset_items
           ADD COLUMN IF NOT EXISTS verifier_mode text NOT NULL DEFAULT 'none';
+        ALTER TABLE scrapedia.dataset_items
+          ADD COLUMN IF NOT EXISTS split_group text;
       `);
     })().catch((err) => {
       schemaInitPromise = null;
@@ -421,17 +425,19 @@ export const repo = {
 
       const countMap = new Map<
         number,
-        { total: number; passed: number; rejected: number; uploaded: number }
+        { total: number; passed: number; rejected: number; review: number; uploaded: number }
       >();
       for (const item of allItems) {
         const entry = countMap.get(item.pipelineId) || {
           total: 0,
           passed: 0,
           rejected: 0,
+          review: 0,
           uploaded: 0,
         };
         entry.total++;
         if (item.qualityStatus === 'passed') entry.passed++;
+        else if (item.qualityStatus === 'review') entry.review++;
         else entry.rejected++;
         if (item.rustfsObjectKey) entry.uploaded++;
         countMap.set(item.pipelineId, entry);
@@ -441,7 +447,7 @@ export const repo = {
         ...r,
         activeVersion: r.activeVersion || 'v1',
         versionsJson: Array.isArray(r.versionsJson) && r.versionsJson.length > 0 ? (r.versionsJson as string[]) : ['v1'],
-        itemCounts: countMap.get(r.id) || { total: 0, passed: 0, rejected: 0, uploaded: 0 },
+        itemCounts: countMap.get(r.id) || { total: 0, passed: 0, rejected: 0, review: 0, uploaded: 0 },
         createdAt: r.createdAt.toISOString(),
         updatedAt: r.updatedAt.toISOString(),
       }));
@@ -462,7 +468,8 @@ export const repo = {
           itemCounts: {
             total: items.length,
             passed: items.filter((i) => i.qualityStatus === 'passed').length,
-            rejected: items.filter((i) => i.qualityStatus !== 'passed').length,
+            rejected: items.filter((i) => i.qualityStatus === 'rejected').length,
+            review: items.filter((i) => i.qualityStatus === 'review').length,
             uploaded: items.filter((i) => Boolean(i.rustfsObjectKey)).length,
           },
         };
@@ -964,6 +971,26 @@ export const repo = {
       .slice(0, 30);
   },
 
+  async getScrapeRun(userId: number, runId: number): Promise<ScrapeRunRecord | null> {
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const rows = await db
+        .select()
+        .from(scrapeRuns)
+        .where(and(eq(scrapeRuns.id, runId), eq(scrapeRuns.userId, userId)))
+        .limit(1);
+      if (!rows[0]) return null;
+      return {
+        ...rows[0],
+        startedAt: rows[0].startedAt.toISOString(),
+        completedAt: rows[0].completedAt ? rows[0].completedAt.toISOString() : null,
+      };
+    }
+    const store = readLocalStore();
+    return store.scrapeRuns.find((r) => r.id === runId && r.userId === userId) || null;
+  },
+
   async insertDatasetItems(
     items: Array<Omit<DatasetItemRecord, 'id' | 'createdAt'>>
   ): Promise<DatasetItemRecord[]> {
@@ -992,7 +1019,7 @@ export const repo = {
       pipelineId?: number;
       runId?: number;
       datasetVersion?: string;
-      qualityStatus?: 'passed' | 'rejected';
+      qualityStatus?: 'passed' | 'rejected' | 'review';
       limit?: number;
     }
   ): Promise<DatasetItemRecord[]> {
@@ -1018,6 +1045,7 @@ export const repo = {
       return rows.map((r) => ({
         ...r,
         verifierMode: r.verifierMode || 'none',
+        splitGroup: r.splitGroup ?? null,
         createdAt: r.createdAt.toISOString(),
       }));
     }
@@ -1035,9 +1063,74 @@ export const repo = {
         }
         return true;
       })
-      .map((item) => ({ ...item, verifierMode: item.verifierMode || 'none' }))
+      .map((item) => ({
+        ...item,
+        verifierMode: item.verifierMode || 'none',
+        splitGroup: item.splitGroup ?? null,
+      }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, maxLimit);
+  },
+
+  async getDatasetItem(userId: number, itemId: number): Promise<DatasetItemRecord | null> {
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const rows = await db
+        .select()
+        .from(datasetItems)
+        .where(and(eq(datasetItems.id, itemId), eq(datasetItems.userId, userId)))
+        .limit(1);
+      if (!rows[0]) return null;
+      return {
+        ...rows[0],
+        verifierMode: rows[0].verifierMode || 'none',
+        splitGroup: rows[0].splitGroup ?? null,
+        createdAt: rows[0].createdAt.toISOString(),
+      };
+    }
+    const store = readLocalStore();
+    const found = store.datasetItems.find((i) => i.id === itemId && i.userId === userId);
+    return found ? { ...found, verifierMode: found.verifierMode || 'none', splitGroup: found.splitGroup ?? null } : null;
+  },
+
+  async updateDatasetItem(
+    userId: number,
+    itemId: number,
+    patch: {
+      qualityStatus?: 'passed' | 'rejected' | 'review';
+      rejectReason?: string | null;
+      rustfsObjectKey?: string | null;
+      splitGroup?: string | null;
+      verifierMode?: string;
+    }
+  ): Promise<DatasetItemRecord | null> {
+    const db = getDrizzleDb();
+    if (db) {
+      await ensurePostgresSchema();
+      const updated = await db
+        .update(datasetItems)
+        .set(patch)
+        .where(and(eq(datasetItems.id, itemId), eq(datasetItems.userId, userId)))
+        .returning();
+      if (!updated[0]) return null;
+      return {
+        ...updated[0],
+        verifierMode: updated[0].verifierMode || 'none',
+        splitGroup: updated[0].splitGroup ?? null,
+        createdAt: updated[0].createdAt.toISOString(),
+      };
+    }
+    const store = readLocalStore();
+    const item = store.datasetItems.find((i) => i.id === itemId && i.userId === userId);
+    if (!item) return null;
+    Object.assign(item, patch);
+    writeLocalStore(store);
+    return {
+      ...item,
+      verifierMode: item.verifierMode || 'none',
+      splitGroup: item.splitGroup ?? null,
+    };
   },
 
   async deleteDatasetItems(
@@ -1045,7 +1138,7 @@ export const repo = {
     criteria: {
       pipelineId: number;
       itemId?: number;
-      qualityStatus?: 'passed' | 'rejected';
+      qualityStatus?: 'passed' | 'rejected' | 'review';
       datasetVersion?: string;
       all?: boolean;
     }

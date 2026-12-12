@@ -1,7 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
-import { GoogleGenAI } from '@google/genai';
+import JSZip from 'jszip';
+import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { isPostgresConfigured } from './src/db/index.ts';
 import { maskAccessKey, repo, tryDecryptSecret } from './src/db/repository.ts';
@@ -25,7 +27,11 @@ import {
   uploadDatasetArtifactToRustfs,
 } from './src/server/rustfs.ts';
 import {
+  assignDatasetSplit,
+  buildYoloDataYaml,
+  type EvaluatedCandidate,
   evaluateCandidate,
+  generateAugmentedVariants,
   getActiveSearchQuery,
   type PipelineStageFlags,
   type PipelineStrategyParams,
@@ -43,23 +49,33 @@ import {
   getLocalSearxngStatus,
   isLocalSearxngInstalled,
 } from './src/server/localSearxng.ts';
+import { validateExternalImageUrl, validateServiceEndpointUrl } from './src/server/ssrf.ts';
+
+const EXPORTS_DIR = path.resolve(process.cwd(), '.data', 'exports');
 
 function sanitizeNodesForStorage(nodesRaw: unknown) {
   if (!Array.isArray(nodesRaw)) return [];
   return nodesRaw.map((node) => {
     if (!node || typeof node !== 'object') return node;
     const n = node as { config?: Record<string, unknown> };
-    if (!n.config || typeof n.config !== 'object' || !('hfToken' in n.config)) {
+    if (
+      !n.config ||
+      typeof n.config !== 'object' ||
+      (!('hfToken' in n.config) && !('roboflowApiKey' in n.config))
+    ) {
       return node;
     }
-    const { hfToken: _omit, ...cleanConfig } = n.config;
+    const { hfToken: _omitHf, roboflowApiKey: _omitRf, ...cleanConfig } = n.config;
     return { ...node, config: cleanConfig };
   });
 }
 
 function sanitizeStrategyForStorage(strategyRaw: unknown) {
   if (!strategyRaw || typeof strategyRaw !== 'object') return {};
-  const { hfToken: _omit, ...clean } = strategyRaw as Record<string, unknown>;
+  const { hfToken: _omitHf, roboflowApiKey: _omitRf, ...clean } = strategyRaw as Record<
+    string,
+    unknown
+  >;
   return clean;
 }
 
@@ -743,12 +759,17 @@ async function startServer() {
     return {
       ok: true,
       stageFlags: {
+        watermarkFilterEnabled: reachableKinds.has('watermark_filter'),
         preprocessEnabled: reachableKinds.has('opencv_preprocess'),
         samEnabled: reachableKinds.has('sam_detect'),
         qualityGateEnabled: reachableKinds.has('quality_gate'),
+        activeLearningEnabled: reachableKinds.has('active_learning_gate'),
+        augmentationEnabled: reachableKinds.has('data_augmentation'),
         loopEnabled: reachableKinds.has('loop_strategy'),
         packEnabled: reachableKinds.has('yolo_pack'),
+        splitEnabled: reachableKinds.has('dataset_split'),
         uploadEnabled: reachableKinds.has('rustfs_upload'),
+        archiveExportEnabled: reachableKinds.has('archive_export'),
       },
     };
   }
@@ -832,6 +853,21 @@ async function startServer() {
     const seenSha256 = new Set<string>();
     const seenDHashes: bigint[] = [];
     const logs: string[] = [];
+    const zip = new JSZip();
+    const manifestEntries: Array<{
+      filename: string;
+      split: 'train' | 'val' | 'test' | 'all';
+      samScore: number;
+      blurScore: number;
+      bbox: [number, number, number, number];
+      sourceUrl: string;
+    }> = [];
+    const uploadedPayloadsForRoboflow: Array<{
+      filename: string;
+      buffer: Buffer;
+      yoloLabel: string;
+      split: 'train' | 'val' | 'test' | null;
+    }> = [];
     const cocoImages: Array<{ id: number; file_name: string; width: number; height: number }> = [];
     const cocoAnnotations: Array<{
       id: number;
@@ -847,6 +883,8 @@ async function startServer() {
     let passedSamCount = 0;
     let uploadedCount = 0;
     let rejectedCount = 0;
+    let reviewCount = 0;
+    let splitPassedCounter = 0;
     let iterations = 0;
 
     const pushLog = (msg: string) => {
@@ -860,7 +898,7 @@ async function startServer() {
         `Starting Scrapedia pipeline for "${params.targetClass}" (run target: ${runTargetCap} / dataset goal: ${params.targetCount} · max loops: ${maxLoopIterations} · stream batch: ${extractConcurrency})`
       );
       pushLog(
-        `Active graph stages: Search -> Extract${stageFlags.preprocessEnabled ? ' -> Preprocess(Sharp)' : ''}${stageFlags.samEnabled ? ' -> SAM/Vision Detect' : ''}${stageFlags.qualityGateEnabled ? ' -> Quality Gate' : ''}${stageFlags.packEnabled ? ` -> Pack(${params.annotationFormat || 'yolo_txt'})` : ''}${stageFlags.uploadEnabled ? ' -> RustFS Store' : ''}`
+        `Active graph stages: Search -> Extract${stageFlags.watermarkFilterEnabled ? ' -> Watermark Filter' : ''}${stageFlags.preprocessEnabled ? ' -> Preprocess(Sharp)' : ''}${stageFlags.samEnabled ? ' -> SAM/Vision Detect' : ''}${stageFlags.qualityGateEnabled ? ' -> Quality Gate' : ''}${stageFlags.activeLearningEnabled ? ' -> Active Learning' : ''}${stageFlags.augmentationEnabled ? ' -> Data Augment' : ''}${stageFlags.packEnabled ? ` -> Pack(${params.annotationFormat || 'yolo_txt'})` : ''}${stageFlags.splitEnabled ? ` -> Split(${params.trainRatio ?? 80}/${params.valRatio ?? 15}/${params.testRatio ?? 5})` : ''}${stageFlags.uploadEnabled ? ' -> RustFS Store' : ''}${stageFlags.archiveExportEnabled ? ' -> Archive Export' : ''}`
       );
 
       // Strict Pre-Flight Checks (Zero Dummy Fallbacks)
@@ -969,6 +1007,29 @@ async function startServer() {
         pushLog(searxCheck.message);
       }
 
+      // Validate Archive Export endpoints / targets before crawling
+      if (stageFlags.archiveExportEnabled) {
+        if (params.exportWebhookUrl?.trim()) {
+          validateServiceEndpointUrl(params.exportWebhookUrl.trim());
+        }
+        if (
+          params.huggingfaceDatasetRepo?.trim() &&
+          !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(params.huggingfaceDatasetRepo.trim())
+        ) {
+          throw new Error(
+            'Invalid Hugging Face Dataset Repo format. Expected "username/dataset-name".'
+          );
+        }
+        if (
+          params.roboflowProject?.trim() &&
+          !/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)?$/.test(params.roboflowProject.trim())
+        ) {
+          throw new Error(
+            'Invalid Roboflow Project format. Expected "workspace/project" or "project-slug".'
+          );
+        }
+      }
+
       pushLog(
         `Project dataset version: ${options.datasetVersion} | Crawl source: ${crawlMode}`
       );
@@ -1032,6 +1093,9 @@ async function startServer() {
           seenCandidateUrls.add(candidate.url);
 
           sendEvent('stage', { stage: 'extract', iteration: iterations });
+          if (stageFlags.watermarkFilterEnabled) {
+            sendEvent('stage', { stage: 'watermark_filter', iteration: iterations });
+          }
           if (stageFlags.preprocessEnabled) {
             sendEvent('stage', { stage: 'preprocess', iteration: iterations });
           }
@@ -1066,56 +1130,111 @@ async function startServer() {
                   ? 'gemini-vision'
                   : 'no-detector';
 
-          let rustfsObjectKey: string | null = null;
           if (evaluated.qualityStatus === 'passed') {
-            passedSamCount++;
-
-            if (stageFlags.uploadEnabled && options.rustfsConn && evaluated.buffer) {
-              sendEvent('stage', { stage: 'rustfs_upload', iteration: iterations });
-              const imgUpload = await uploadDatasetArtifactToRustfs(
-                options.rustfsConn,
-                `images/${evaluated.filename}`,
-                evaluated.buffer,
-                'image/jpeg'
-              );
-
-              const format = params.annotationFormat || 'yolo_txt';
-              let lblWarn = '';
-              if (
-                stageFlags.packEnabled &&
-                (format === 'yolo_txt' || format === 'both') &&
-                evaluated.yoloLabel
-              ) {
-                const lblUpload = await uploadDatasetArtifactToRustfs(
-                  options.rustfsConn,
-                  `labels/${evaluated.filename.replace(/\.jpg$/, '.txt')}`,
-                  evaluated.yoloLabel,
-                  'text/plain'
+            const itemsToCommit: EvaluatedCandidate[] = [evaluated];
+            if (stageFlags.activeLearningEnabled && evaluated.verifierMode === 'gemini_vision') {
+              sendEvent('stage', { stage: 'active_learning', iteration: iterations });
+            }
+            if (stageFlags.augmentationEnabled && evaluated.buffer) {
+              sendEvent('stage', { stage: 'data_augmentation', iteration: iterations });
+              const augmented = await generateAugmentedVariants(evaluated, params);
+              if (augmented.length > 0) {
+                itemsToCommit.push(...augmented);
+                pushLog(
+                  `[AUGMENT] Generated +${augmented.length} variant(s) for ${evaluated.filename}`
                 );
-                if (!lblUpload.uploaded) {
-                  lblWarn = ` (label upload failed: ${lblUpload.error || 'unknown error'})`;
-                }
+              }
+            }
+
+            for (const commitItem of itemsToCommit) {
+              if (runController.signal.aborted || passedSamCount >= runTargetCap) break;
+              passedSamCount++;
+
+              const splitGroup: 'train' | 'val' | 'test' | null = stageFlags.splitEnabled
+                ? assignDatasetSplit(
+                    splitPassedCounter++,
+                    params.trainRatio ?? 80,
+                    params.valRatio ?? 15,
+                    params.testRatio ?? 5
+                  )
+                : null;
+              if (stageFlags.splitEnabled) {
+                sendEvent('stage', { stage: 'dataset_split', iteration: iterations });
               }
 
+              const imgRelPath = splitGroup
+                ? `${splitGroup}/images/${commitItem.filename}`
+                : `images/${commitItem.filename}`;
+              const lblRelPath = splitGroup
+                ? `${splitGroup}/labels/${commitItem.filename.replace(/\.jpg$/i, '.txt')}`
+                : `labels/${commitItem.filename.replace(/\.jpg$/i, '.txt')}`;
+
+              let rustfsObjectKey: string | null = null;
+              if (stageFlags.uploadEnabled && options.rustfsConn && commitItem.buffer) {
+                sendEvent('stage', { stage: 'rustfs_upload', iteration: iterations });
+                const imgUpload = await uploadDatasetArtifactToRustfs(
+                  options.rustfsConn,
+                  imgRelPath,
+                  commitItem.buffer,
+                  'image/jpeg'
+                );
+
+                const format = params.annotationFormat || 'yolo_txt';
+                let lblWarn = '';
+                if (
+                  stageFlags.packEnabled &&
+                  (format === 'yolo_txt' || format === 'both') &&
+                  commitItem.yoloLabel
+                ) {
+                  const lblUpload = await uploadDatasetArtifactToRustfs(
+                    options.rustfsConn,
+                    lblRelPath,
+                    commitItem.yoloLabel,
+                    'text/plain'
+                  );
+                  if (!lblUpload.uploaded) {
+                    lblWarn = ` (label upload failed: ${lblUpload.error || 'unknown error'})`;
+                  }
+                }
+
+                if (imgUpload.uploaded) {
+                  rustfsObjectKey = imgUpload.objectKey;
+                  uploadedCount++;
+                  pushLog(
+                    `PASS ${commitItem.filename}${splitGroup ? ` [${splitGroup}]` : ''} | Score=${commitItem.samScore.toFixed(2)} [${modeTag}] | Blur=${commitItem.blurScore} | UPLOADED -> s3://${options.rustfsConn.bucket}/${imgUpload.objectKey}${lblWarn}`
+                  );
+                } else {
+                  rustfsObjectKey = null;
+                  pushLog(
+                    `PASS ${commitItem.filename}${splitGroup ? ` [${splitGroup}]` : ''} | Score=${commitItem.samScore.toFixed(2)} [${modeTag}] | Blur=${commitItem.blurScore} | RUSTFS UPLOAD FAILED (${imgUpload.error || 'unknown error'})`
+                  );
+                }
+              } else {
+                pushLog(
+                  `PASS ${commitItem.filename}${splitGroup ? ` [${splitGroup}]` : ''} | Score=${commitItem.samScore.toFixed(2)} [${modeTag}] | Blur=${commitItem.blurScore} | ${commitItem.width}x${commitItem.height}`
+                );
+              }
+
+              const format = params.annotationFormat || 'yolo_txt';
               if (
-                stageFlags.packEnabled &&
+                (stageFlags.packEnabled || stageFlags.archiveExportEnabled) &&
                 (format === 'coco_json' || format === 'both') &&
-                evaluated.verifierMode !== 'none' &&
-                evaluated.bbox[2] > 0 &&
-                evaluated.bbox[3] > 0
+                commitItem.verifierMode !== 'none' &&
+                commitItem.bbox[2] > 0 &&
+                commitItem.bbox[3] > 0
               ) {
                 const imgIdx = cocoImages.length + 1;
                 cocoImages.push({
                   id: imgIdx,
-                  file_name: evaluated.filename,
-                  width: evaluated.width,
-                  height: evaluated.height,
+                  file_name: imgRelPath,
+                  width: commitItem.width,
+                  height: commitItem.height,
                 });
-                const [cx, cy, bw, bh] = evaluated.bbox;
-                const bx = Math.max(0, (cx - bw / 2) * evaluated.width);
-                const by = Math.max(0, (cy - bh / 2) * evaluated.height);
-                const bwPx = bw * evaluated.width;
-                const bhPx = bh * evaluated.height;
+                const [cx, cy, bw, bh] = commitItem.bbox;
+                const bx = Math.max(0, (cx - bw / 2) * commitItem.width);
+                const by = Math.max(0, (cy - bh / 2) * commitItem.height);
+                const bwPx = bw * commitItem.width;
+                const bhPx = bh * commitItem.height;
                 cocoAnnotations.push({
                   id: imgIdx,
                   image_id: imgIdx,
@@ -1131,66 +1250,119 @@ async function startServer() {
                 });
               }
 
-              if (imgUpload.uploaded) {
-                rustfsObjectKey = imgUpload.objectKey;
-                uploadedCount++;
-                pushLog(
-                  `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | UPLOADED -> s3://${options.rustfsConn.bucket}/${imgUpload.objectKey}${lblWarn}`
-                );
-              } else {
-                rustfsObjectKey = null;
-                pushLog(
-                  `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | RUSTFS UPLOAD FAILED (${imgUpload.error || 'unknown error'})`
-                );
+              if (stageFlags.archiveExportEnabled && commitItem.buffer) {
+                zip.file(imgRelPath, commitItem.buffer);
+                if (commitItem.yoloLabel) {
+                  zip.file(lblRelPath, commitItem.yoloLabel);
+                }
+                manifestEntries.push({
+                  filename: imgRelPath,
+                  split: splitGroup || 'all',
+                  samScore: commitItem.samScore,
+                  blurScore: commitItem.blurScore,
+                  bbox: commitItem.bbox,
+                  sourceUrl: commitItem.sourceUrl,
+                });
+                if (params.roboflowProject?.trim() && uploadedPayloadsForRoboflow.length < 30) {
+                  uploadedPayloadsForRoboflow.push({
+                    filename: commitItem.filename,
+                    buffer: commitItem.buffer,
+                    yoloLabel: commitItem.yoloLabel,
+                    split: splitGroup,
+                  });
+                }
               }
-            } else {
-              pushLog(
-                `PASS ${evaluated.filename} | Score=${evaluated.samScore.toFixed(2)} [${modeTag}] | Blur=${evaluated.blurScore} | ${evaluated.width}x${evaluated.height}`
-              );
+
+              const itemPayload = {
+                sourceUrl: commitItem.sourceUrl,
+                sourceDomain: commitItem.sourceDomain,
+                filename: commitItem.filename,
+                width: commitItem.width,
+                height: commitItem.height,
+                blurScore: commitItem.blurScore,
+                samScore: commitItem.samScore,
+                samMaskAreaRatio: commitItem.samMaskAreaRatio,
+                bboxJson: commitItem.bbox,
+                labelClass: commitItem.labelClass,
+                qualityStatus: commitItem.qualityStatus,
+                rejectReason: commitItem.rejectReason,
+                verifierMode: commitItem.verifierMode,
+                splitGroup,
+                rustfsObjectKey,
+                previewUrl: commitItem.previewUrl,
+              };
+
+              const insertedItems = await repo.insertDatasetItems([
+                {
+                  runId,
+                  pipelineId: options.pipelineId,
+                  userId: options.userId,
+                  datasetVersion: options.datasetVersion,
+                  ...itemPayload,
+                },
+              ]);
+
+              sendEvent('item', {
+                id: insertedItems[0]?.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                pipelineId: options.pipelineId,
+                runId,
+                datasetVersion: options.datasetVersion,
+                ...itemPayload,
+                createdAt: insertedItems[0]?.createdAt ?? new Date().toISOString(),
+              });
             }
           } else {
-            rejectedCount++;
-            pushLog(
-              `REJECT ${evaluated.filename} [${modeTag}] | Reason: ${evaluated.rejectReason}`
-            );
-          }
+            if (evaluated.qualityStatus === 'review') {
+              reviewCount++;
+              sendEvent('stage', { stage: 'active_learning', iteration: iterations });
+              pushLog(
+                `REVIEW QUEUE ${evaluated.filename} [${modeTag}] | Score=${evaluated.samScore.toFixed(2)} | ${evaluated.rejectReason}`
+              );
+            } else {
+              rejectedCount++;
+              pushLog(
+                `REJECT ${evaluated.filename} [${modeTag}] | Reason: ${evaluated.rejectReason}`
+              );
+            }
 
-          const itemPayload = {
-            sourceUrl: evaluated.sourceUrl,
-            sourceDomain: evaluated.sourceDomain,
-            filename: evaluated.filename,
-            width: evaluated.width,
-            height: evaluated.height,
-            blurScore: evaluated.blurScore,
-            samScore: evaluated.samScore,
-            samMaskAreaRatio: evaluated.samMaskAreaRatio,
-            bboxJson: evaluated.bbox,
-            labelClass: evaluated.labelClass,
-            qualityStatus: evaluated.qualityStatus,
-            rejectReason: evaluated.rejectReason,
-            verifierMode: evaluated.verifierMode,
-            rustfsObjectKey,
-            previewUrl: evaluated.previewUrl,
-          };
+            const itemPayload = {
+              sourceUrl: evaluated.sourceUrl,
+              sourceDomain: evaluated.sourceDomain,
+              filename: evaluated.filename,
+              width: evaluated.width,
+              height: evaluated.height,
+              blurScore: evaluated.blurScore,
+              samScore: evaluated.samScore,
+              samMaskAreaRatio: evaluated.samMaskAreaRatio,
+              bboxJson: evaluated.bbox,
+              labelClass: evaluated.labelClass,
+              qualityStatus: evaluated.qualityStatus,
+              rejectReason: evaluated.rejectReason,
+              verifierMode: evaluated.verifierMode,
+              splitGroup: null as string | null,
+              rustfsObjectKey: null as string | null,
+              previewUrl: evaluated.previewUrl,
+            };
 
-          const insertedItems = await repo.insertDatasetItems([
-            {
-              runId,
+            const insertedItems = await repo.insertDatasetItems([
+              {
+                runId,
+                pipelineId: options.pipelineId,
+                userId: options.userId,
+                datasetVersion: options.datasetVersion,
+                ...itemPayload,
+              },
+            ]);
+
+            sendEvent('item', {
+              id: insertedItems[0]?.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
               pipelineId: options.pipelineId,
-              userId: options.userId,
+              runId,
               datasetVersion: options.datasetVersion,
               ...itemPayload,
-            },
-          ]);
-
-          sendEvent('item', {
-            id: insertedItems[0]?.id ?? `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            pipelineId: options.pipelineId,
-            runId,
-            datasetVersion: options.datasetVersion,
-            ...itemPayload,
-            createdAt: insertedItems[0]?.createdAt ?? new Date().toISOString(),
-          });
+              createdAt: insertedItems[0]?.createdAt ?? new Date().toISOString(),
+            });
+          }
 
           sendEvent('metrics', {
             searchedCount,
@@ -1244,14 +1416,35 @@ async function startServer() {
         return;
       }
 
+      // Generate YOLO data.yaml when Dataset Split or Archive Export is active
+      const dataYamlContent =
+        stageFlags.splitEnabled || stageFlags.archiveExportEnabled
+          ? buildYoloDataYaml(params.targetClass, stageFlags.splitEnabled)
+          : null;
       if (
+        dataYamlContent &&
+        stageFlags.splitEnabled &&
+        params.generateDataYaml !== false &&
         stageFlags.uploadEnabled &&
-        stageFlags.packEnabled &&
-        options.rustfsConn &&
+        options.rustfsConn
+      ) {
+        const yamlUpload = await uploadDatasetArtifactToRustfs(
+          options.rustfsConn,
+          'data.yaml',
+          dataYamlContent,
+          'text/yaml'
+        );
+        if (yamlUpload.uploaded) {
+          pushLog(`Uploaded YOLO data.yaml -> s3://${options.rustfsConn.bucket}/${yamlUpload.objectKey}`);
+        }
+      }
+
+      let cocoPayload: string | null = null;
+      if (
         cocoImages.length > 0 &&
         (params.annotationFormat === 'coco_json' || params.annotationFormat === 'both')
       ) {
-        const cocoPayload = JSON.stringify(
+        cocoPayload = JSON.stringify(
           {
             images: cocoImages,
             annotations: cocoAnnotations,
@@ -1260,18 +1453,235 @@ async function startServer() {
           null,
           2
         );
-        const cocoUpload = await uploadDatasetArtifactToRustfs(
-          options.rustfsConn,
-          'annotations/instances.json',
-          cocoPayload,
-          'application/json'
-        );
-        if (cocoUpload.uploaded) {
-          pushLog(
-            `Uploaded COCO annotations -> s3://${options.rustfsConn.bucket}/${cocoUpload.objectKey}`
+        if (stageFlags.uploadEnabled && stageFlags.packEnabled && options.rustfsConn) {
+          const cocoUpload = await uploadDatasetArtifactToRustfs(
+            options.rustfsConn,
+            'annotations/instances.json',
+            cocoPayload,
+            'application/json'
           );
-        } else {
-          pushLog(`COCO annotations upload failed: ${cocoUpload.error || 'unknown error'}`);
+          if (cocoUpload.uploaded) {
+            pushLog(
+              `Uploaded COCO annotations -> s3://${options.rustfsConn.bucket}/${cocoUpload.objectKey}`
+            );
+          } else {
+            pushLog(`COCO annotations upload failed: ${cocoUpload.error || 'unknown error'}`);
+          }
+        }
+      }
+
+      // Archive / Export Packager (ZIP + RustFS archive + Hugging Face + Roboflow + Webhook)
+      if (stageFlags.archiveExportEnabled) {
+        sendEvent('stage', { stage: 'archive_export', iteration: iterations });
+        if (dataYamlContent) {
+          zip.file('data.yaml', dataYamlContent);
+        }
+        if (cocoPayload) {
+          zip.file('annotations/instances.json', cocoPayload);
+        }
+        const manifestPayload = JSON.stringify(
+          {
+            runId,
+            pipelineId: options.pipelineId,
+            datasetVersion: options.datasetVersion,
+            targetClass: params.targetClass,
+            splitEnabled: stageFlags.splitEnabled,
+            augmentationEnabled: stageFlags.augmentationEnabled,
+            totalPassed: passedSamCount,
+            totalReviewQueued: reviewCount,
+            totalRejected: rejectedCount,
+            generatedAt: new Date().toISOString(),
+            items: manifestEntries,
+          },
+          null,
+          2
+        );
+        zip.file('manifest.json', manifestPayload);
+
+        let zipBuffer: Buffer | null = null;
+        let zipUrl: string | null = null;
+        if (params.exportZip !== false) {
+          fs.mkdirSync(EXPORTS_DIR, { recursive: true });
+          zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+          const zipFileOnDisk = path.join(EXPORTS_DIR, `run_${runId}.zip`);
+          fs.writeFileSync(zipFileOnDisk, zipBuffer);
+          zipUrl = `/api/runs/${runId}/export.zip`;
+          const slugClass = params.targetClass.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'dataset';
+          pushLog(
+            `[ARCHIVE] Dataset ZIP packaged (${Math.max(1, Math.round(zipBuffer.byteLength / 1024))} KB) -> ${zipUrl}`
+          );
+          sendEvent('archive', {
+            runId,
+            zipUrl,
+            filename: `${slugClass}_${options.datasetVersion}_run_${runId}.zip`,
+          });
+
+          if (
+            params.uploadArchiveToRustfs !== false &&
+            stageFlags.uploadEnabled &&
+            options.rustfsConn
+          ) {
+            const archiveUpload = await uploadDatasetArtifactToRustfs(
+              options.rustfsConn,
+              `exports/dataset_${options.datasetVersion}_run_${runId}.zip`,
+              zipBuffer,
+              'application/zip'
+            );
+            if (archiveUpload.uploaded) {
+              pushLog(
+                `[ARCHIVE] Uploaded ZIP -> s3://${options.rustfsConn.bucket}/${archiveUpload.objectKey}`
+              );
+            } else {
+              pushLog(
+                `[ARCHIVE] ZIP RustFS upload failed: ${archiveUpload.error || 'unknown error'}`
+              );
+            }
+          }
+        }
+
+        // Hugging Face Datasets Push
+        const hfRepo = params.huggingfaceDatasetRepo?.trim();
+        const hfToken = (params.hfToken || process.env.HF_TOKEN || '').trim();
+        if (hfRepo) {
+          if (!hfToken) {
+            pushLog('[HF PUSH] Skipped: HF_TOKEN not provided.');
+          } else {
+            try {
+              const ndjsonLines = [
+                JSON.stringify({
+                  key: 'header',
+                  value: {
+                    summary: `Scrapedia dataset push (${params.targetClass} ${options.datasetVersion} run #${runId})`,
+                  },
+                }),
+              ];
+              if (dataYamlContent) {
+                ndjsonLines.push(
+                  JSON.stringify({
+                    key: 'file',
+                    value: {
+                      path: 'data.yaml',
+                      encoding: 'base64',
+                      content: Buffer.from(dataYamlContent, 'utf8').toString('base64'),
+                    },
+                  })
+                );
+              }
+              ndjsonLines.push(
+                JSON.stringify({
+                  key: 'file',
+                  value: {
+                    path: 'manifest.json',
+                    encoding: 'base64',
+                    content: Buffer.from(manifestPayload, 'utf8').toString('base64'),
+                  },
+                })
+              );
+              if (zipBuffer && zipBuffer.byteLength <= 35 * 1024 * 1024) {
+                ndjsonLines.push(
+                  JSON.stringify({
+                    key: 'file',
+                    value: {
+                      path: `exports/run_${runId}.zip`,
+                      encoding: 'base64',
+                      content: zipBuffer.toString('base64'),
+                    },
+                  })
+                );
+              }
+              const hfResp = await fetch(
+                `https://huggingface.co/api/datasets/${hfRepo}/commit/main`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${hfToken}`,
+                    'Content-Type': 'application/x-ndjson',
+                  },
+                  body: ndjsonLines.join('\n'),
+                }
+              );
+              if (hfResp.ok) {
+                pushLog(`[HF PUSH] Committed dataset artifacts to https://huggingface.co/datasets/${hfRepo}`);
+              } else {
+                const errTxt = (await hfResp.text()).slice(0, 180);
+                pushLog(`[HF PUSH] Failed (HTTP ${hfResp.status}): ${errTxt}`);
+              }
+            } catch (hfErr) {
+              pushLog(
+                `[HF PUSH] Error: ${hfErr instanceof Error ? hfErr.message : 'Commit request failed'}`
+              );
+            }
+          }
+        }
+
+        // Roboflow Upload API Push
+        const rfProj = params.roboflowProject?.trim();
+        const rfKey = (params.roboflowApiKey || process.env.ROBOFLOW_API_KEY || '').trim();
+        if (rfProj) {
+          if (!rfKey) {
+            pushLog('[ROBOFLOW PUSH] Skipped: Roboflow API key not provided.');
+          } else {
+            let rfUploaded = 0;
+            for (const entry of uploadedPayloadsForRoboflow) {
+              try {
+                const rfUrl = new URL(`https://api.roboflow.com/dataset/${rfProj}/upload`);
+                rfUrl.searchParams.set('api_key', rfKey);
+                rfUrl.searchParams.set('name', entry.filename);
+                if (entry.split) rfUrl.searchParams.set('split', entry.split);
+                const form = new FormData();
+                form.append(
+                  'file',
+                  new Blob([new Uint8Array(entry.buffer)], { type: 'image/jpeg' }),
+                  entry.filename
+                );
+                const rfResp = await fetch(rfUrl.toString(), {
+                  method: 'POST',
+                  body: form,
+                });
+                if (rfResp.ok) rfUploaded++;
+              } catch {
+                // continue uploading remaining samples
+              }
+            }
+            pushLog(
+              `[ROBOFLOW PUSH] Uploaded ${rfUploaded}/${uploadedPayloadsForRoboflow.length} sample(s) to Roboflow project "${rfProj}".`
+            );
+          }
+        }
+
+        // Webhook Notification POST (SSRF-validated)
+        if (params.exportWebhookUrl?.trim()) {
+          try {
+            const safeWebhook = validateServiceEndpointUrl(params.exportWebhookUrl.trim());
+            const whResp = await fetch(safeWebhook.toString(), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'scrapedia.dataset.exported',
+                runId,
+                pipelineId: options.pipelineId,
+                datasetVersion: options.datasetVersion,
+                targetClass: params.targetClass,
+                metrics: {
+                  searchedCount,
+                  downloadedCount,
+                  preprocessedCount,
+                  passedSamCount,
+                  uploadedCount,
+                  rejectedCount,
+                  reviewCount,
+                  iterations,
+                },
+                zipUrl,
+                exportedAt: new Date().toISOString(),
+              }),
+            });
+            pushLog(`[WEBHOOK] Delivered export notification (HTTP ${whResp.status}).`);
+          } catch (whErr) {
+            pushLog(
+              `[WEBHOOK] Delivery failed: ${whErr instanceof Error ? whErr.message : 'Request error'}`
+            );
+          }
         }
       }
 
@@ -1289,7 +1699,7 @@ async function startServer() {
       });
 
       pushLog(
-        `Pipeline finished: ${passedSamCount} verified images, ${uploadedCount} uploaded to RustFS, ${rejectedCount} rejected across ${iterations} loop(s).`
+        `Pipeline finished: ${passedSamCount} verified images, ${uploadedCount} uploaded to RustFS, ${reviewCount} queued for review, ${rejectedCount} rejected across ${iterations} loop(s).`
       );
       sendEvent('done', {
         runId,
@@ -1459,6 +1869,132 @@ async function startServer() {
     }
   });
 
+  app.get('/api/runs/:runId/export.zip', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const runId = Number(req.params.runId);
+      if (!Number.isInteger(runId) || runId <= 0) {
+        res.status(400).json({ error: 'Invalid runId.' });
+        return;
+      }
+      const run = await repo.getScrapeRun(req.user!.id, runId);
+      if (!run) {
+        res.status(404).json({ error: 'Scrape run not found.' });
+        return;
+      }
+      const resolvedPath = path.resolve(EXPORTS_DIR, `run_${runId}.zip`);
+      if (!resolvedPath.startsWith(EXPORTS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+        res.status(404).json({ error: 'Archive ZIP has not been packaged for this run.' });
+        return;
+      }
+      const safeSlug = run.searchQuery.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'dataset';
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="scrapedia_${safeSlug}_${run.datasetVersion}_run_${runId}.zip"`
+      );
+      fs.createReadStream(resolvedPath).pipe(res);
+    } catch (err) {
+      console.error('Export ZIP stream error:', err);
+      res.status(500).json({ error: 'Failed to stream export ZIP.' });
+    }
+  });
+
+  app.patch('/api/dataset-items/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const itemId = Number(req.params.id);
+      const nextStatus = req.body?.qualityStatus;
+      const splitGroup =
+        req.body?.splitGroup === 'train' ||
+        req.body?.splitGroup === 'val' ||
+        req.body?.splitGroup === 'test'
+          ? (req.body.splitGroup as 'train' | 'val' | 'test')
+          : undefined;
+
+      if (!itemId || (nextStatus !== 'passed' && nextStatus !== 'rejected')) {
+        res.status(400).json({ error: 'Valid item id and qualityStatus ("passed" | "rejected") are required.' });
+        return;
+      }
+
+      const existing = await repo.getDatasetItem(req.user!.id, itemId);
+      if (!existing) {
+        res.status(404).json({ error: 'Dataset item not found.' });
+        return;
+      }
+
+      let nextRustfsKey = existing.rustfsObjectKey;
+      if (nextStatus === 'passed' && !nextRustfsKey && existing.previewUrl) {
+        try {
+          const proj = await repo.getPipeline(req.user!.id, existing.pipelineId);
+          const rustfsConn = await resolveRustfsConnection(req.user!.id, proj?.rustfsConfigId, {
+            searchQuery: '',
+            targetClass: proj?.targetClass || existing.labelClass,
+            targetCount: proj?.targetCount || 1,
+            batchSize: 1,
+            maxIterations: 1,
+            resizeWidth: 640,
+            resizeHeight: 640,
+            cropMode: 'letterbox',
+            blurThreshold: 110,
+            samModel: 'auto',
+            samConfidenceThreshold: 0.5,
+            minAreaRatio: 0.08,
+            maxAreaRatio: 0.88,
+            strategyMode: 'multi_angle_industrial',
+          });
+          if (rustfsConn) {
+            const safeUrl = validateExternalImageUrl(existing.sourceUrl || existing.previewUrl);
+            const imgResp = await fetch(safeUrl.toString());
+            if (imgResp.ok) {
+              const buf = Buffer.from(await imgResp.arrayBuffer());
+              const prefixSplit = splitGroup || existing.splitGroup;
+              const imgPath = prefixSplit
+                ? `${prefixSplit}/images/${existing.filename}`
+                : `images/${existing.filename}`;
+              const up = await uploadDatasetArtifactToRustfs(
+                rustfsConn,
+                imgPath,
+                buf,
+                'image/jpeg'
+              );
+              if (up.uploaded) {
+                nextRustfsKey = up.objectKey;
+              }
+              const bbox = Array.isArray(existing.bboxJson)
+                ? (existing.bboxJson as [number, number, number, number])
+                : [0, 0, 0, 0];
+              if (bbox[2] > 0 && bbox[3] > 0) {
+                const lblPath = prefixSplit
+                  ? `${prefixSplit}/labels/${existing.filename.replace(/\.jpg$/i, '.txt')}`
+                  : `labels/${existing.filename.replace(/\.jpg$/i, '.txt')}`;
+                const yoloLine = `0 ${bbox[0].toFixed(6)} ${bbox[1].toFixed(6)} ${bbox[2].toFixed(6)} ${bbox[3].toFixed(6)}\n`;
+                await uploadDatasetArtifactToRustfs(rustfsConn, lblPath, yoloLine, 'text/plain');
+              }
+            }
+          }
+        } catch {
+          // Non-blocking: still mark approved in DB even if remote source URL expired
+        }
+      }
+
+      const updated = await repo.updateDatasetItem(req.user!.id, itemId, {
+        qualityStatus: nextStatus,
+        rejectReason:
+          nextStatus === 'passed'
+            ? null
+            : typeof req.body?.rejectReason === 'string' && req.body.rejectReason.trim()
+              ? req.body.rejectReason.trim()
+              : 'rejected_by_human_review',
+        rustfsObjectKey: nextRustfsKey,
+        ...(splitGroup ? { splitGroup } : {}),
+      });
+
+      res.json({ item: updated });
+    } catch (err) {
+      console.error('Review dataset item error:', err);
+      res.status(500).json({ error: 'Failed to update dataset item review status.' });
+    }
+  });
+
   app.delete('/api/dataset-items/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const itemId = Number(req.params.id);
@@ -1507,8 +2043,10 @@ async function startServer() {
       const pipelineId = Number(req.body?.pipelineId);
       const mode = String(req.body?.mode || '');
       const qualityStatus =
-        req.body?.qualityStatus === 'passed' || req.body?.qualityStatus === 'rejected'
-          ? (req.body.qualityStatus as 'passed' | 'rejected')
+        req.body?.qualityStatus === 'passed' ||
+        req.body?.qualityStatus === 'rejected' ||
+        req.body?.qualityStatus === 'review'
+          ? (req.body.qualityStatus as 'passed' | 'rejected' | 'review')
           : undefined;
       const datasetVersion =
         typeof req.body?.datasetVersion === 'string' && req.body.datasetVersion.trim()
@@ -1520,7 +2058,9 @@ async function startServer() {
         return;
       }
       if (mode === 'status' && !qualityStatus) {
-        res.status(400).json({ error: 'qualityStatus (passed/rejected) is required for status deletion.' });
+        res.status(400).json({
+          error: 'qualityStatus (passed/review/rejected) is required for status deletion.',
+        });
         return;
       }
       if (mode === 'version' && !datasetVersion) {
@@ -1577,37 +2117,407 @@ async function startServer() {
     res.json({ pythonScript: py, notebookJson: ipynb });
   });
 
-  app.post('/api/ai-help', async (req, res) => {
-    const targetClass = String(req.body?.targetClass || 'object').trim();
-    const goal = String(req.body?.prompt || '').trim();
-    const apiKey = process.env.GEMINI_API_KEY;
+  const AI_ALLOWED_NODE_KINDS = new Set([
+    'image_search',
+    'extract_fetch',
+    'watermark_filter',
+    'opencv_preprocess',
+    'sam_detect',
+    'quality_gate',
+    'active_learning_gate',
+    'data_augmentation',
+    'loop_strategy',
+    'yolo_pack',
+    'dataset_split',
+    'rustfs_upload',
+    'archive_export',
+  ]);
 
-    if (apiKey) {
-      try {
-        const ai = new GoogleGenAI({ apiKey });
-        const result = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: `You are an object detection dataset architect for Scrapedia (OpenCV + SAM 3.1 CUDA + RustFS).
-Target class: "${targetClass}". User question: "${goal || 'Suggest optimal search query strategy and SAM 3.1 thresholds'}".
-Provide a concise, practical 3-bullet recommendation covering:
-1) Search query variations to scrape hundreds of diverse images
-2) Recommended OpenCV blur threshold & crop mode
-3) Recommended SAM 3.1 confidence & area ratio bounds.`,
-        });
-        res.json({ suggestion: result.text || '' });
-        return;
-      } catch {
-        // Fall through to deterministic recommendation
+  function sanitizeAiSuggestedChanges(raw: unknown): Array<{
+    nodeId?: string;
+    nodeKind: string;
+    action: 'update' | 'add';
+    subtitle?: string;
+    reason: string;
+    configPatch: Record<string, string | number | boolean>;
+  }> {
+    if (!Array.isArray(raw)) return [];
+    const results: Array<{
+      nodeId?: string;
+      nodeKind: string;
+      action: 'update' | 'add';
+      subtitle?: string;
+      reason: string;
+      configPatch: Record<string, string | number | boolean>;
+    }> = [];
+
+    for (const item of raw.slice(0, 8)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const nodeKind = typeof obj.nodeKind === 'string' ? obj.nodeKind.trim() : '';
+      if (!AI_ALLOWED_NODE_KINDS.has(nodeKind)) continue;
+      const action = obj.action === 'add' ? 'add' : 'update';
+      const rawPatch =
+        obj.configPatch && typeof obj.configPatch === 'object'
+          ? (obj.configPatch as Record<string, unknown>)
+          : {};
+      const patch: Record<string, string | number | boolean> = {};
+
+      if (typeof rawPatch.searchQuery === 'string' && rawPatch.searchQuery.trim()) {
+        patch.searchQuery = rawPatch.searchQuery.trim().slice(0, 120);
       }
+      if (typeof rawPatch.targetClass === 'string' && rawPatch.targetClass.trim()) {
+        patch.targetClass = rawPatch.targetClass.trim().slice(0, 80);
+      }
+      if (
+        typeof rawPatch.crawlMode === 'string' &&
+        [
+          'searxng',
+          'multi_source_web',
+          'wikimedia_only',
+          'openverse_only',
+          'seed_urls',
+          'local_folder_colab',
+        ].includes(rawPatch.crawlMode)
+      ) {
+        patch.crawlMode = rawPatch.crawlMode;
+      }
+      if (typeof rawPatch.searxngEngines === 'string' && rawPatch.searxngEngines.trim()) {
+        patch.searxngEngines = rawPatch.searxngEngines.trim().slice(0, 160);
+      }
+      if (typeof rawPatch.batchSize === 'number' && Number.isFinite(rawPatch.batchSize)) {
+        patch.batchSize = Math.max(1, Math.min(500, Math.round(rawPatch.batchSize)));
+      }
+      if (typeof rawPatch.blockedDomains === 'string' && rawPatch.blockedDomains.trim()) {
+        patch.blockedDomains = rawPatch.blockedDomains.trim().slice(0, 600);
+      }
+      if (typeof rawPatch.blockStockKeywords === 'boolean') {
+        patch.blockStockKeywords = rawPatch.blockStockKeywords;
+      }
+      if (typeof rawPatch.detectWatermarkOverlay === 'boolean') {
+        patch.detectWatermarkOverlay = rawPatch.detectWatermarkOverlay;
+      }
+      if (
+        typeof rawPatch.resizeWidth === 'number' &&
+        [512, 640, 1024].includes(Math.round(rawPatch.resizeWidth))
+      ) {
+        patch.resizeWidth = Math.round(rawPatch.resizeWidth);
+      }
+      if (
+        typeof rawPatch.resizeHeight === 'number' &&
+        [512, 640, 1024].includes(Math.round(rawPatch.resizeHeight))
+      ) {
+        patch.resizeHeight = Math.round(rawPatch.resizeHeight);
+      }
+      if (
+        typeof rawPatch.cropMode === 'string' &&
+        ['letterbox', 'sam_bbox_crop', 'center_crop'].includes(rawPatch.cropMode)
+      ) {
+        patch.cropMode = rawPatch.cropMode;
+      }
+      if (typeof rawPatch.blurThreshold === 'number' && Number.isFinite(rawPatch.blurThreshold)) {
+        patch.blurThreshold = Math.max(20, Math.min(400, Math.round(rawPatch.blurThreshold)));
+      }
+      if (
+        typeof rawPatch.samConfidenceThreshold === 'number' &&
+        Number.isFinite(rawPatch.samConfidenceThreshold)
+      ) {
+        patch.samConfidenceThreshold = Number(
+          Math.max(0.2, Math.min(0.98, rawPatch.samConfidenceThreshold)).toFixed(2)
+        );
+      }
+      if (typeof rawPatch.minAreaRatio === 'number' && Number.isFinite(rawPatch.minAreaRatio)) {
+        patch.minAreaRatio = Number(Math.max(0.01, Math.min(0.5, rawPatch.minAreaRatio)).toFixed(2));
+      }
+      if (typeof rawPatch.maxAreaRatio === 'number' && Number.isFinite(rawPatch.maxAreaRatio)) {
+        patch.maxAreaRatio = Number(Math.max(0.3, Math.min(0.99, rawPatch.maxAreaRatio)).toFixed(2));
+      }
+      if (
+        typeof rawPatch.reviewMinConfidence === 'number' &&
+        Number.isFinite(rawPatch.reviewMinConfidence)
+      ) {
+        patch.reviewMinConfidence = Number(
+          Math.max(0.1, Math.min(0.85, rawPatch.reviewMinConfidence)).toFixed(2)
+        );
+      }
+      if (typeof rawPatch.secondaryVerifyGemini === 'boolean') {
+        patch.secondaryVerifyGemini = rawPatch.secondaryVerifyGemini;
+      }
+      if (typeof rawPatch.queueBorderlineForReview === 'boolean') {
+        patch.queueBorderlineForReview = rawPatch.queueBorderlineForReview;
+      }
+      if (typeof rawPatch.augmentFlip === 'boolean') patch.augmentFlip = rawPatch.augmentFlip;
+      if (typeof rawPatch.augmentBrightness === 'boolean') {
+        patch.augmentBrightness = rawPatch.augmentBrightness;
+      }
+      if (typeof rawPatch.augmentRotate === 'boolean') patch.augmentRotate = rawPatch.augmentRotate;
+      if (
+        typeof rawPatch.augmentMultiplier === 'number' &&
+        Number.isFinite(rawPatch.augmentMultiplier)
+      ) {
+        patch.augmentMultiplier = Math.max(1, Math.min(3, Math.round(rawPatch.augmentMultiplier)));
+      }
+      if (typeof rawPatch.targetCount === 'number' && Number.isFinite(rawPatch.targetCount)) {
+        patch.targetCount = Math.max(1, Math.min(10000, Math.round(rawPatch.targetCount)));
+      }
+      if (typeof rawPatch.maxIterations === 'number' && Number.isFinite(rawPatch.maxIterations)) {
+        patch.maxIterations = Math.max(1, Math.min(100, Math.round(rawPatch.maxIterations)));
+      }
+      if (
+        typeof rawPatch.strategyMode === 'string' &&
+        ['multi_angle_industrial', 'diverse_context', 'strict_single_query'].includes(
+          rawPatch.strategyMode
+        )
+      ) {
+        patch.strategyMode = rawPatch.strategyMode;
+      }
+      if (
+        typeof rawPatch.annotationFormat === 'string' &&
+        ['yolo_txt', 'coco_json', 'both'].includes(rawPatch.annotationFormat)
+      ) {
+        patch.annotationFormat = rawPatch.annotationFormat;
+      }
+      if (typeof rawPatch.trainRatio === 'number' && Number.isFinite(rawPatch.trainRatio)) {
+        patch.trainRatio = Math.max(10, Math.min(95, Math.round(rawPatch.trainRatio)));
+      }
+      if (typeof rawPatch.valRatio === 'number' && Number.isFinite(rawPatch.valRatio)) {
+        patch.valRatio = Math.max(0, Math.min(60, Math.round(rawPatch.valRatio)));
+      }
+      if (typeof rawPatch.testRatio === 'number' && Number.isFinite(rawPatch.testRatio)) {
+        patch.testRatio = Math.max(0, Math.min(60, Math.round(rawPatch.testRatio)));
+      }
+      if (typeof rawPatch.generateDataYaml === 'boolean') {
+        patch.generateDataYaml = rawPatch.generateDataYaml;
+      }
+      if (typeof rawPatch.exportZip === 'boolean') {
+        patch.exportZip = rawPatch.exportZip;
+      }
+
+      results.push({
+        ...(typeof obj.nodeId === 'string' && obj.nodeId.trim()
+          ? { nodeId: obj.nodeId.trim().slice(0, 64) }
+          : {}),
+        nodeKind,
+        action,
+        ...(typeof obj.subtitle === 'string' && obj.subtitle.trim()
+          ? { subtitle: obj.subtitle.trim().slice(0, 60) }
+          : {}),
+        reason:
+          typeof obj.reason === 'string' && obj.reason.trim()
+            ? obj.reason.trim().slice(0, 220)
+            : `Configure ${nodeKind}`,
+        configPatch: patch,
+      });
+    }
+    return results;
+  }
+
+  app.post('/api/ai-help', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+      });
+      return;
     }
 
-    res.json({
-      suggestion: [
-        `Search Queries: Combine "${targetClass}", "${targetClass} outdoor", "${targetClass} close up", and "${targetClass} industrial" with Multi-Angle Loop Strategy to prevent yield exhaustion.`,
-        `OpenCV Preprocess: Use 640×640 letterbox resize and Laplacian variance >= 110 to filter motion blur before GPU inference.`,
-        `SAM 3.1 Gate: Set confidence >= 0.84 and mask area ratio between 0.08 and 0.85 to reject tiny background clutter and extreme crops.`,
-      ].join('\n\n'),
+    const projectName = String(req.body?.projectName || 'Scrapedia Project').trim().slice(0, 120);
+    const activeVersion = String(req.body?.activeVersion || 'v1').trim().slice(0, 32);
+    const targetClass = String(req.body?.targetClass || 'object').trim().slice(0, 80);
+    const goal = String(req.body?.prompt || '').trim().slice(0, 1200);
+
+    const rawNodes = Array.isArray(req.body?.nodes) ? req.body.nodes.slice(0, 32) : [];
+    const sanitizedNodesContext = rawNodes.map((n: unknown) => {
+      const node = (n && typeof n === 'object' ? n : {}) as Record<string, unknown>;
+      const rawCfg =
+        node.config && typeof node.config === 'object'
+          ? { ...(node.config as Record<string, unknown>) }
+          : {};
+      const hasHfToken = Boolean(rawCfg.hfToken);
+      const hasRoboflowApiKey = Boolean(rawCfg.roboflowApiKey);
+      delete rawCfg.hfToken;
+      delete rawCfg.roboflowApiKey;
+      return {
+        id: String(node.id || ''),
+        kind: String(node.kind || ''),
+        title: String(node.title || ''),
+        subtitle: String(node.subtitle || ''),
+        config: {
+          ...rawCfg,
+          ...(hasHfToken ? { hfTokenConfigured: true } : {}),
+          ...(hasRoboflowApiKey ? { roboflowApiKeyConfigured: true } : {}),
+        },
+      };
     });
+
+    const rawEdges = Array.isArray(req.body?.edges) ? req.body.edges.slice(0, 64) : [];
+    const sanitizedEdgesContext = rawEdges.map((e: unknown) => {
+      const edge = (e && typeof e === 'object' ? e : {}) as Record<string, unknown>;
+      return {
+        source: String(edge.source || ''),
+        target: String(edge.target || ''),
+        label: edge.label ? String(edge.label) : undefined,
+      };
+    });
+
+    const metricsContext =
+      req.body?.metrics && typeof req.body.metrics === 'object' ? req.body.metrics : null;
+
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history.slice(-8) : [];
+    const formattedHistory = rawHistory
+      .map((m: unknown) => {
+        const msg = (m && typeof m === 'object' ? m : {}) as Record<string, unknown>;
+        const role = msg.role === 'assistant' ? 'Assistant' : 'User';
+        const text = typeof msg.text === 'string' ? msg.text.slice(0, 600) : '';
+        return text ? `${role}: ${text}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const systemInstruction = `You are Scrapedia's senior computer vision dataset pipeline architect.
+You receive the user's FULL active visual pipeline graph (all nodes, configs, edges, project metadata, and latest run metrics).
+Available Scrapedia node kinds: image_search, extract_fetch, watermark_filter, opencv_preprocess, sam_detect, quality_gate, active_learning_gate, data_augmentation, loop_strategy, yolo_pack, dataset_split, rustfs_upload, archive_export.
+Note: SAM 3.1 (sam3.1_multiplex.pt) strictly requires HF_TOKEN when sam_detect uses auto/sam3.1.
+Respond in the user's language (Indonesian if the prompt is Indonesian or empty default, English if English).
+Keep "reply" concise, actionable, and grounded in the actual nodes/metrics provided.
+When parameter improvements or missing helpful nodes (e.g. watermark_filter, active_learning_gate, data_augmentation, dataset_split, archive_export) are appropriate, include concrete entries in "suggestedChanges" so the user can click Apply to Canvas.
+Only set keys inside configPatch that belong to the target nodeKind. Use "action": "update" with the exact existing "nodeId" when modifying an active node, or "action": "add" when recommending a new node not yet in the graph.`;
+
+      const promptText = [
+        `Project: ${projectName} (version ${activeVersion}, targetClass="${targetClass}")`,
+        `Active Nodes JSON:\n${JSON.stringify(sanitizedNodesContext, null, 2)}`,
+        `Active Edges JSON:\n${JSON.stringify(sanitizedEdgesContext)}`,
+        metricsContext ? `Latest Run Metrics:\n${JSON.stringify(metricsContext)}` : '',
+        formattedHistory ? `Recent Conversation:\n${formattedHistory}` : '',
+        `User Request: ${
+          goal ||
+          'Audit seluruh pipeline aktif ini, identifikasi bottleneck atau node penting yang belum ada, dan sarankan optimasi parameter yang bisa langsung di-Apply ke kanvas.'
+        }`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const result = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: promptText,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: {
+                type: Type.STRING,
+                description:
+                  'Concise analysis and actionable recommendation tailored to the active pipeline graph.',
+              },
+              suggestedChanges: {
+                type: Type.ARRAY,
+                description: 'Concrete node updates or additions that can be applied to the canvas.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    nodeId: {
+                      type: Type.STRING,
+                      description: 'Existing node ID to update when action is "update".',
+                    },
+                    nodeKind: {
+                      type: Type.STRING,
+                      description: 'Valid Scrapedia NodeKind.',
+                    },
+                    action: {
+                      type: Type.STRING,
+                      description: '"update" or "add".',
+                    },
+                    subtitle: {
+                      type: Type.STRING,
+                      description: 'Optional concise node subtitle (<= 40 chars).',
+                    },
+                    reason: {
+                      type: Type.STRING,
+                      description: 'Short explanation of this change.',
+                    },
+                    configPatch: {
+                      type: Type.OBJECT,
+                      description: 'Typed config properties to apply to the node.',
+                      properties: {
+                        searchQuery: { type: Type.STRING },
+                        targetClass: { type: Type.STRING },
+                        crawlMode: { type: Type.STRING },
+                        searxngEngines: { type: Type.STRING },
+                        batchSize: { type: Type.INTEGER },
+                        blockedDomains: { type: Type.STRING },
+                        blockStockKeywords: { type: Type.BOOLEAN },
+                        detectWatermarkOverlay: { type: Type.BOOLEAN },
+                        resizeWidth: { type: Type.INTEGER },
+                        resizeHeight: { type: Type.INTEGER },
+                        cropMode: { type: Type.STRING },
+                        blurThreshold: { type: Type.NUMBER },
+                        samConfidenceThreshold: { type: Type.NUMBER },
+                        minAreaRatio: { type: Type.NUMBER },
+                        maxAreaRatio: { type: Type.NUMBER },
+                        reviewMinConfidence: { type: Type.NUMBER },
+                        secondaryVerifyGemini: { type: Type.BOOLEAN },
+                        queueBorderlineForReview: { type: Type.BOOLEAN },
+                        augmentFlip: { type: Type.BOOLEAN },
+                        augmentBrightness: { type: Type.BOOLEAN },
+                        augmentRotate: { type: Type.BOOLEAN },
+                        augmentMultiplier: { type: Type.INTEGER },
+                        targetCount: { type: Type.INTEGER },
+                        maxIterations: { type: Type.INTEGER },
+                        strategyMode: { type: Type.STRING },
+                        annotationFormat: { type: Type.STRING },
+                        trainRatio: { type: Type.INTEGER },
+                        valRatio: { type: Type.INTEGER },
+                        testRatio: { type: Type.INTEGER },
+                        generateDataYaml: { type: Type.BOOLEAN },
+                        exportZip: { type: Type.BOOLEAN },
+                      },
+                    },
+                  },
+                  required: ['nodeKind', 'action', 'reason', 'configPatch'],
+                },
+              },
+            },
+            required: ['reply', 'suggestedChanges'],
+          },
+        },
+      });
+
+      const rawText = (result.text ?? '{}').trim();
+      const parsed = JSON.parse(rawText) as {
+        reply?: string;
+        suggestedChanges?: unknown;
+      };
+      const reply =
+        typeof parsed.reply === 'string' && parsed.reply.trim()
+          ? parsed.reply.trim()
+          : 'Tidak ada ringkasan yang dikembalikan.';
+      const suggestedChanges = sanitizeAiSuggestedChanges(parsed.suggestedChanges);
+
+      res.json({
+        reply,
+        suggestion: reply,
+        suggestedChanges,
+      });
+    } catch (err) {
+      console.error('AI Help Gemini request failed:', err);
+      const errMsg =
+        err instanceof Error ? err.message : 'Failed to generate AI Help recommendation.';
+      res.status(502).json({
+        error: `AI Help request failed: ${errMsg}`,
+      });
+    }
   });
 
   // ==========================================

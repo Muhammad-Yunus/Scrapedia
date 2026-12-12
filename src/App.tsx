@@ -24,9 +24,11 @@ import {
   buildProjectRustfsPrefix,
   DEFAULT_EDGES,
   DEFAULT_NODES,
+  DEFAULT_STOCK_BLOCKED_DOMAINS,
   MODULE_CATALOG,
 } from './data/defaultPipeline';
 import {
+  AiHelpSuggestedChange,
   AuthUser,
   DatasetItem,
   FlowEdge,
@@ -113,6 +115,9 @@ export default function App() {
   } | null>(null);
   const [datasetItems, setDatasetItems] = useState<DatasetItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
+  const [latestArchiveZip, setLatestArchiveZip] = useState<{ runId: number; filename: string } | null>(
+    null
+  );
 
   // Modals
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -288,12 +293,17 @@ export default function App() {
   const derivedParams = useMemo(() => {
     const searchNode = nodes.find((n) => n.kind === 'image_search');
     const extractNode = nodes.find((n) => n.kind === 'extract_fetch');
+    const watermarkNode = nodes.find((n) => n.kind === 'watermark_filter');
     const preprocessNode = nodes.find((n) => n.kind === 'opencv_preprocess');
     const samNode = nodes.find((n) => n.kind === 'sam_detect');
     const gateNode = nodes.find((n) => n.kind === 'quality_gate');
+    const activeLearningNode = nodes.find((n) => n.kind === 'active_learning_gate');
+    const augmentNode = nodes.find((n) => n.kind === 'data_augmentation');
     const loopNode = nodes.find((n) => n.kind === 'loop_strategy');
     const packNode = nodes.find((n) => n.kind === 'yolo_pack');
+    const splitNode = nodes.find((n) => n.kind === 'dataset_split');
     const rustfsNode = nodes.find((n) => n.kind === 'rustfs_upload');
+    const archiveNode = nodes.find((n) => n.kind === 'archive_export');
 
     const searchQuery = searchNode?.config.searchQuery || 'forklift';
     const targetClass = searchNode?.config.targetClass || searchQuery;
@@ -315,6 +325,9 @@ export default function App() {
       extractConcurrency,
       maxIterations: loopNode?.config.maxIterations || 8,
       strategyMode: loopNode?.config.strategyMode || 'multi_angle_industrial',
+      blockedDomains: watermarkNode?.config.blockedDomains ?? DEFAULT_STOCK_BLOCKED_DOMAINS,
+      blockStockKeywords: watermarkNode?.config.blockStockKeywords !== false,
+      detectWatermarkOverlay: watermarkNode?.config.detectWatermarkOverlay !== false,
       resizeWidth: preprocessNode?.config.resizeWidth || 640,
       resizeHeight: preprocessNode?.config.resizeHeight || 640,
       cropMode: preprocessNode?.config.cropMode || 'letterbox',
@@ -329,7 +342,18 @@ export default function App() {
       minAreaRatio: samNode?.config.minAreaRatio ?? 0.08,
       maxAreaRatio: samNode?.config.maxAreaRatio ?? 0.88,
       colabWorkerUrl: samNode?.config.colabWorkerUrl || '',
+      reviewMinConfidence: activeLearningNode?.config.reviewMinConfidence ?? 0.40,
+      secondaryVerifyGemini: activeLearningNode?.config.secondaryVerifyGemini !== false,
+      queueBorderlineForReview: activeLearningNode?.config.queueBorderlineForReview !== false,
+      augmentFlip: augmentNode?.config.augmentFlip !== false,
+      augmentBrightness: augmentNode?.config.augmentBrightness !== false,
+      augmentRotate: augmentNode?.config.augmentRotate === true,
+      augmentMultiplier: augmentNode?.config.augmentMultiplier ?? 2,
       annotationFormat: packNode?.config.annotationFormat || 'yolo_txt',
+      trainRatio: splitNode?.config.trainRatio ?? 80,
+      valRatio: splitNode?.config.valRatio ?? 15,
+      testRatio: splitNode?.config.testRatio ?? 5,
+      generateDataYaml: splitNode?.config.generateDataYaml !== false,
       rustfsEndpoint: activeRustfs?.endpoint || envRustfsStatus?.endpoint || 'http://localhost:9000',
       rustfsBucket:
         rustfsNode?.config.rustfsBucket?.trim() ||
@@ -337,6 +361,12 @@ export default function App() {
         envRustfsStatus?.bucket ||
         'scrapedia-datasets',
       rustfsPrefix: structuredRustfsPrefix,
+      exportZip: archiveNode?.config.exportZip !== false,
+      uploadArchiveToRustfs: archiveNode?.config.uploadArchiveToRustfs !== false,
+      exportWebhookUrl: archiveNode?.config.exportWebhookUrl || '',
+      huggingfaceDatasetRepo: archiveNode?.config.huggingfaceDatasetRepo || '',
+      roboflowProject: archiveNode?.config.roboflowProject || '',
+      roboflowApiKey: archiveNode?.config.roboflowApiKey || '',
     };
   }, [nodes, pipelineName, structuredRustfsPrefix, activeRustfs, envRustfsStatus]);
 
@@ -557,7 +587,38 @@ export default function App() {
                   searxngEngines: '',
                   batchSize: 12,
                 }
-              : {},
+              : kind === 'watermark_filter'
+                ? {
+                    blockedDomains: DEFAULT_STOCK_BLOCKED_DOMAINS,
+                    blockStockKeywords: true,
+                    detectWatermarkOverlay: true,
+                  }
+                : kind === 'active_learning_gate'
+                  ? {
+                      reviewMinConfidence: 0.40,
+                      secondaryVerifyGemini: true,
+                      queueBorderlineForReview: true,
+                    }
+                  : kind === 'data_augmentation'
+                    ? {
+                        augmentFlip: true,
+                        augmentBrightness: true,
+                        augmentRotate: false,
+                        augmentMultiplier: 2,
+                      }
+                    : kind === 'dataset_split'
+                      ? {
+                          trainRatio: 80,
+                          valRatio: 15,
+                          testRatio: 5,
+                          generateDataYaml: true,
+                        }
+                      : kind === 'archive_export'
+                        ? {
+                            exportZip: true,
+                            uploadArchiveToRustfs: true,
+                          }
+                        : {},
       };
       setNodes((prev) => [...prev, newNode]);
       const sourceId = connectFromId ?? selectedNodeId;
@@ -711,6 +772,7 @@ export default function App() {
     setIsRunning(true);
     setMetrics(INITIAL_METRICS);
     setLogs([]);
+    setLatestArchiveZip(null);
     setActiveStage('search');
     setTerminalMode('normal'); // Auto-open docked terminal console on run
 
@@ -783,6 +845,13 @@ export default function App() {
                 setPipelineId(item.pipelineId);
               }
               setDatasetItems((prev) => [item, ...prev].slice(0, 200));
+            } else if (evtName === 'archive') {
+              if (payload.runId) {
+                setLatestArchiveZip({
+                  runId: Number(payload.runId),
+                  filename: String(payload.filename || `scrapedia_run_${payload.runId}.zip`),
+                });
+              }
             } else if (evtName === 'error') {
               hasError = true;
               const errMsg = String(payload.message || 'Pipeline aborted due to error.');
@@ -878,6 +947,139 @@ export default function App() {
     notify('Optimized OpenCV blur & SAM 3.1 thresholds.');
   };
 
+  const handleApplyAiSuggestions = useCallback(
+    (changes: AiHelpSuggestedChange[]) => {
+      if (!changes || changes.length === 0) return;
+
+      const preferredUpstream: Partial<Record<NodeKind, NodeKind[]>> = {
+        watermark_filter: ['extract_fetch', 'image_search'],
+        opencv_preprocess: ['watermark_filter', 'extract_fetch'],
+        sam_detect: ['opencv_preprocess', 'watermark_filter', 'extract_fetch'],
+        quality_gate: ['sam_detect', 'opencv_preprocess'],
+        active_learning_gate: ['quality_gate', 'sam_detect'],
+        data_augmentation: ['quality_gate', 'sam_detect', 'loop_strategy'],
+        loop_strategy: ['quality_gate', 'sam_detect', 'extract_fetch'],
+        yolo_pack: ['data_augmentation', 'quality_gate', 'sam_detect'],
+        dataset_split: ['yolo_pack', 'data_augmentation', 'quality_gate'],
+        rustfs_upload: ['dataset_split', 'yolo_pack', 'quality_gate'],
+        archive_export: ['rustfs_upload', 'dataset_split', 'yolo_pack'],
+      };
+
+      const nextNodes = [...nodes];
+      const nextEdges = [...edges];
+      let appliedCount = 0;
+
+      for (const chg of changes) {
+        const safePatch = { ...(chg.configPatch || {}) };
+        delete safePatch.hfToken;
+        delete safePatch.roboflowApiKey;
+
+        const targetIdx =
+          (chg.nodeId ? nextNodes.findIndex((n) => n.id === chg.nodeId) : -1) !== -1
+            ? nextNodes.findIndex((n) => n.id === chg.nodeId)
+            : nextNodes.findIndex((n) => n.kind === chg.nodeKind);
+
+        if (targetIdx !== -1) {
+          const existing = nextNodes[targetIdx];
+          nextNodes[targetIdx] = {
+            ...existing,
+            subtitle: chg.subtitle?.trim() || existing.subtitle,
+            config: {
+              ...existing.config,
+              ...safePatch,
+            },
+          };
+          appliedCount++;
+        } else if (chg.action === 'add') {
+          const def = MODULE_CATALOG.find((m) => m.kind === chg.nodeKind);
+          if (!def) continue;
+
+          const upstreamChoices = preferredUpstream[chg.nodeKind] || [];
+          const upstreamNode =
+            upstreamChoices
+              .map((k) => nextNodes.find((n) => n.kind === k))
+              .find((n): n is FlowNode => Boolean(n)) ||
+            nextNodes[nextNodes.length - 1];
+
+          const newId = `node_${chg.nodeKind}_ai_${Date.now().toString(36).slice(-4)}_${appliedCount}`;
+          const baseX = upstreamNode ? upstreamNode.x + 215 : 280 + (nextNodes.length % 4) * 50;
+          const baseY = upstreamNode ? upstreamNode.y + 72 : 160 + (nextNodes.length % 4) * 40;
+
+          const defaultCfg: Partial<NodeConfig> =
+            chg.nodeKind === 'watermark_filter'
+              ? {
+                  blockedDomains: DEFAULT_STOCK_BLOCKED_DOMAINS,
+                  blockStockKeywords: true,
+                  detectWatermarkOverlay: true,
+                }
+              : chg.nodeKind === 'active_learning_gate'
+                ? {
+                    reviewMinConfidence: 0.4,
+                    secondaryVerifyGemini: true,
+                    queueBorderlineForReview: true,
+                  }
+                : chg.nodeKind === 'data_augmentation'
+                  ? {
+                      augmentFlip: true,
+                      augmentBrightness: true,
+                      augmentRotate: false,
+                      augmentMultiplier: 2,
+                    }
+                  : chg.nodeKind === 'dataset_split'
+                    ? {
+                        trainRatio: 80,
+                        valRatio: 15,
+                        testRatio: 5,
+                        generateDataYaml: true,
+                      }
+                    : chg.nodeKind === 'archive_export'
+                      ? {
+                          exportZip: true,
+                          uploadArchiveToRustfs: true,
+                        }
+                      : {};
+
+          const newNode: FlowNode = {
+            id: newId,
+            kind: chg.nodeKind,
+            title: def.title,
+            subtitle: chg.subtitle?.trim() || def.defaultSubtitle,
+            palette: def.palette,
+            x: baseX,
+            y: baseY,
+            config: {
+              ...defaultCfg,
+              ...safePatch,
+            },
+          };
+
+          nextNodes.push(newNode);
+          if (upstreamNode) {
+            nextEdges.push({
+              id: `edge_${upstreamNode.id}_${newId}_${Date.now().toString(36).slice(-3)}`,
+              source: upstreamNode.id,
+              target: newId,
+              sourcePort: 'right',
+              targetPort: 'left',
+              color: 'charcoal',
+              label: 'AI route',
+            });
+          }
+          appliedCount++;
+        }
+      }
+
+      if (appliedCount > 0) {
+        setNodes(nextNodes);
+        setEdges(nextEdges);
+        notify(`Applied ${appliedCount} AI suggestion(s) to canvas.`);
+      } else {
+        notify('No matching canvas changes were applied.');
+      }
+    },
+    [nodes, edges, notify]
+  );
+
   const handleDeleteSingleDatasetItem = async (item: DatasetItem) => {
     if (!authToken || !galleryProject) return;
     const itemId = Number(item.id);
@@ -900,9 +1102,61 @@ export default function App() {
     );
   };
 
+  const handleReviewDatasetItem = async (
+    item: DatasetItem,
+    nextStatus: 'passed' | 'rejected'
+  ) => {
+    if (!authToken) return;
+    const itemId = Number(item.id);
+    if (!Number.isFinite(itemId)) return;
+    const resp = await fetch(`/api/dataset-items/${itemId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ qualityStatus: nextStatus }),
+    });
+    const data = (await resp.json()) as { item?: DatasetItem; error?: string };
+    if (!resp.ok || !data.item) {
+      notify(data.error || 'Failed to update curation review status.');
+      return;
+    }
+    setDatasetItems((prev) =>
+      prev.map((x) => (String(x.id) === String(item.id) ? data.item! : x))
+    );
+    await refreshUserData(authToken);
+    notify(
+      nextStatus === 'passed'
+        ? `Approved ${item.filename} into dataset.`
+        : `Rejected ${item.filename}.`
+    );
+  };
+
+  const handleDownloadArchiveZip = async (runId: number, filename: string) => {
+    if (!authToken) return;
+    const resp = await fetch(`/api/runs/${runId}/export.zip`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { error?: string };
+      notify(err.error || 'Archive ZIP is not available for download.');
+      return;
+    }
+    const blob = await resp.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename || `scrapedia_run_${runId}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+  };
+
   const handleBulkDeleteDatasetItems = async (options: {
     mode: 'status' | 'version' | 'all';
-    qualityStatus?: 'passed' | 'rejected';
+    qualityStatus?: 'passed' | 'rejected' | 'review';
     datasetVersion?: string;
   }) => {
     if (!authToken || !galleryProject) return;
@@ -1293,6 +1547,8 @@ export default function App() {
             {/* Right Module Catalog / Inspector Drawer */}
             <RightDrawer
               nodes={nodes}
+              edges={edges}
+              metrics={metrics}
               selectedNode={selectedNode}
               selectedEdge={selectedEdge}
               onClearSelection={() => {
@@ -1305,6 +1561,7 @@ export default function App() {
               onConnectNodes={handleConnectNodes}
               onUpdateEdge={handleUpdateEdge}
               onDeleteEdge={handleDeleteEdge}
+              onApplyAiSuggestions={handleApplyAiSuggestions}
               projectName={pipelineName}
               activeVersion={activeVersion}
               targetClass={derivedParams.targetClass}
@@ -1345,6 +1602,9 @@ export default function App() {
         metrics={metrics}
         targetCount={galleryProject?.targetCount || derivedParams.targetCount}
         loading={galleryLoading}
+        latestArchiveZip={latestArchiveZip}
+        onDownloadArchiveZip={handleDownloadArchiveZip}
+        onReviewItem={handleReviewDatasetItem}
         onDeleteSingleItem={handleDeleteSingleDatasetItem}
         onBulkDelete={handleBulkDeleteDatasetItems}
       />
@@ -1419,7 +1679,15 @@ export default function App() {
                 object presence and bounding boxes.
               </p>
               <p>
-                <strong className="text-zinc-900">4. Structured RustFS Storage:</strong> Streams
+                <strong className="text-zinc-900">4. Active Learning, Augment &amp; Split:</strong>{' '}
+                Optional gates filter stock watermarks pre-SAM, queue borderline detections for
+                review, augment passed images with remapped boxes, split into{' '}
+                <code className="font-mono">train/val/test</code> +{' '}
+                <code className="font-mono">data.yaml</code>, and bundle{' '}
+                <code className="font-mono">.zip</code> / Hugging Face / Roboflow exports.
+              </p>
+              <p>
+                <strong className="text-zinc-900">5. Structured RustFS Storage:</strong> Streams
                 images and YOLO/COCO annotations into versioned project paths (`projects/&lt;slug&gt;/&lt;version&gt;/`).
               </p>
             </div>

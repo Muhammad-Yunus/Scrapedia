@@ -32,21 +32,29 @@ interface TerminalConsoleProps {
 const STAGE_LABEL: Record<string, string> = {
   search: 'Searching & Crawling',
   extract: 'Extracting Streams',
+  watermark_filter: 'Watermark & Text Filter',
   preprocess: 'OpenCV Preprocess',
   sam_detect: 'SAM 3.1 / Vision Detect',
   quality_gate: 'Quality Gate Check',
+  active_learning: 'Active Learning Gate',
+  data_augmentation: 'Data Augmentation',
   loop_strategy: 'Loop Strategy',
+  dataset_split: 'Train / Val / Test Split',
   rustfs_upload: 'Uploading to RustFS S3',
+  archive_export: 'Packaging & Pushing Archive',
 };
 
 function getLineClass(line: string): string {
   if (line.includes('[ERROR]') || line.includes('Error:')) {
     return 'text-rose-400';
   }
-  if (line.includes('REJECT ') || line.includes('FAILED')) {
+  if (line.includes('REJECT ') || line.includes('FAILED') || line.includes('[TERMINATED]')) {
     return 'text-amber-300';
   }
-  if (line.includes('PASS ')) {
+  if (line.includes('REVIEW QUEUE')) {
+    return 'text-violet-300';
+  }
+  if (line.includes('PASS ') || line.includes('[AUGMENT]') || line.includes('[ARCHIVE]') || line.includes('[HF PUSH]') || line.includes('[ROBOFLOW PUSH]') || line.includes('[WEBHOOK]')) {
     return 'text-emerald-300';
   }
   if (line.includes('s3://') || line.includes('RustFS connected')) {

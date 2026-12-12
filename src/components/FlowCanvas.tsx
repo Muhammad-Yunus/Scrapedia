@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Check,
   ChevronDown,
   ChevronUp,
   Crop,
   Download,
+  Eye,
   HardDriveUpload,
   Loader2,
   Maximize2,
@@ -19,7 +21,10 @@ import {
   Scan,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
+  Split,
   Square,
   StickyNote,
   Tag,
@@ -128,18 +133,28 @@ export function renderNodeIcon(kind: NodeKind, className: string) {
       return <Search className={className} strokeWidth={1.9} />;
     case 'extract_fetch':
       return <Download className={className} strokeWidth={1.9} />;
+    case 'watermark_filter':
+      return <ShieldAlert className={className} strokeWidth={1.9} />;
     case 'opencv_preprocess':
       return <Crop className={className} strokeWidth={1.9} />;
     case 'sam_detect':
       return <Scan className={className} strokeWidth={1.9} />;
     case 'quality_gate':
       return <ShieldCheck className={className} strokeWidth={1.9} />;
+    case 'active_learning_gate':
+      return <Eye className={className} strokeWidth={1.9} />;
+    case 'data_augmentation':
+      return <Sparkles className={className} strokeWidth={1.9} />;
     case 'loop_strategy':
       return <Repeat className={className} strokeWidth={1.9} />;
     case 'yolo_pack':
       return <Tag className={className} strokeWidth={1.9} />;
+    case 'dataset_split':
+      return <Split className={className} strokeWidth={1.9} />;
     case 'rustfs_upload':
       return <HardDriveUpload className={className} strokeWidth={1.9} />;
+    case 'archive_export':
+      return <Archive className={className} strokeWidth={1.9} />;
   }
 }
 
@@ -247,11 +262,16 @@ function stageMatchesNode(activeStage: string | null, kind: NodeKind): boolean {
   if (!activeStage) return false;
   if (activeStage === 'search' && kind === 'image_search') return true;
   if (activeStage === 'extract' && kind === 'extract_fetch') return true;
+  if (activeStage === 'watermark_filter' && kind === 'watermark_filter') return true;
   if (activeStage === 'preprocess' && kind === 'opencv_preprocess') return true;
   if (activeStage === 'sam_detect' && kind === 'sam_detect') return true;
   if (activeStage === 'quality_gate' && (kind === 'quality_gate' || kind === 'yolo_pack')) return true;
+  if (activeStage === 'active_learning' && kind === 'active_learning_gate') return true;
+  if (activeStage === 'data_augmentation' && kind === 'data_augmentation') return true;
   if (activeStage === 'loop_strategy' && kind === 'loop_strategy') return true;
+  if (activeStage === 'dataset_split' && kind === 'dataset_split') return true;
   if (activeStage === 'rustfs_upload' && kind === 'rustfs_upload') return true;
+  if (activeStage === 'archive_export' && kind === 'archive_export') return true;
   return false;
 }
 
@@ -709,11 +729,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   <p className="text-zinc-600">
                     <span className="font-medium text-zinc-800">Image Search</span> (cari kandidat) →{' '}
                     <span className="font-medium text-zinc-800">Extract &amp; Fetch</span> (unduh &amp; dedup) →{' '}
+                    <span className="font-medium text-zinc-800">[Watermark Filter]</span> →{' '}
                     <span className="font-medium text-zinc-800">OpenCV Crop</span> (blur &amp; resize) →{' '}
-                    <span className="font-medium text-zinc-800">SAM 3.1 Detect</span> (segmentasi objek) →{' '}
-                    <span className="font-medium text-zinc-800">Quality Gate</span> (filter skor &amp; area) →{' '}
-                    <span className="font-medium text-zinc-800">Loop Strategy</span> (ulang hingga target) →{' '}
-                    <span className="font-medium text-zinc-800">YOLO Labels &amp; RustFS Store</span> (ekspor &amp; unggah).
+                    <span className="font-medium text-zinc-800">SAM 3.1 Detect</span> →{' '}
+                    <span className="font-medium text-zinc-800">Quality Gate</span> →{' '}
+                    <span className="font-medium text-zinc-800">[Active Learning / Augment]</span> →{' '}
+                    <span className="font-medium text-zinc-800">Loop Strategy</span> →{' '}
+                    <span className="font-medium text-zinc-800">YOLO + [Split / RustFS / Archive ZIP]</span>.
                   </p>
                 </div>
                 <div className="pt-2 border-t border-black/[0.06] space-y-1">
@@ -1100,11 +1122,13 @@ export const FlowCanvas: React.FC<FlowCanvasProps> = ({
                   <p className="text-zinc-600">
                     <span className="font-medium text-zinc-800">Image Search</span> →{' '}
                     <span className="font-medium text-zinc-800">Extract &amp; Fetch</span> →{' '}
+                    <span className="font-medium text-zinc-800">[Watermark Filter]</span> →{' '}
                     <span className="font-medium text-zinc-800">OpenCV Crop</span> →{' '}
                     <span className="font-medium text-zinc-800">SAM 3.1 Detect</span> →{' '}
                     <span className="font-medium text-zinc-800">Quality Gate</span> →{' '}
+                    <span className="font-medium text-zinc-800">[Active Learning / Augment]</span> →{' '}
                     <span className="font-medium text-zinc-800">Loop Strategy</span> →{' '}
-                    <span className="font-medium text-zinc-800">YOLO Labels &amp; RustFS Store</span>
+                    <span className="font-medium text-zinc-800">YOLO + [Split / RustFS / ZIP]</span>
                   </p>
                 </div>
                 <div className="pt-2 border-t border-black/[0.06] space-y-1">

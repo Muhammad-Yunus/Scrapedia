@@ -46,15 +46,45 @@ export interface PipelineStrategyParams {
   annotationFormat?: 'yolo_txt' | 'coco_json' | 'both';
   rustfsBucket?: string;
   rustfsPrefix?: string;
+  // Watermark & Text Filter
+  blockedDomains?: string;
+  blockStockKeywords?: boolean;
+  detectWatermarkOverlay?: boolean;
+  // Data Augmentation
+  augmentFlip?: boolean;
+  augmentBrightness?: boolean;
+  augmentRotate?: boolean;
+  augmentMultiplier?: number;
+  // Train / Val / Test Split
+  trainRatio?: number;
+  valRatio?: number;
+  testRatio?: number;
+  generateDataYaml?: boolean;
+  // Active Learning Gate
+  reviewMinConfidence?: number;
+  secondaryVerifyGemini?: boolean;
+  queueBorderlineForReview?: boolean;
+  // Archive / Export Packager
+  exportZip?: boolean;
+  uploadArchiveToRustfs?: boolean;
+  exportWebhookUrl?: string;
+  huggingfaceDatasetRepo?: string;
+  roboflowProject?: string;
+  roboflowApiKey?: string;
 }
 
 export interface PipelineStageFlags {
+  watermarkFilterEnabled: boolean;
   preprocessEnabled: boolean;
   samEnabled: boolean;
   qualityGateEnabled: boolean;
+  activeLearningEnabled: boolean;
+  augmentationEnabled: boolean;
   loopEnabled: boolean;
   packEnabled: boolean;
+  splitEnabled: boolean;
   uploadEnabled: boolean;
+  archiveExportEnabled: boolean;
 }
 
 export interface EvaluatedCandidate {
@@ -69,7 +99,7 @@ export interface EvaluatedCandidate {
   samMaskAreaRatio: number;
   bbox: [number, number, number, number];
   labelClass: string;
-  qualityStatus: 'passed' | 'rejected';
+  qualityStatus: 'passed' | 'rejected' | 'review';
   rejectReason: string | null;
   verifierMode: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none';
   buffer: Buffer | null;
@@ -1129,6 +1159,116 @@ Return:
   }
 }
 
+const DEFAULT_WATERMARK_DOMAINS = [
+  'alamy.com',
+  '123rf.com',
+  'shutterstock.com',
+  'gettyimages.com',
+  'gettyimages.co.uk',
+  'istockphoto.com',
+  'dreamstime.com',
+  'depositphotos.com',
+  'stock.adobe.com',
+  'vecteezy.com',
+  'pond5.com',
+  'bigstockphoto.com',
+  'canstockphoto.com',
+  'featurepics.com',
+  'dissolve.com',
+];
+
+function checkCandidateWatermarkMetadata(
+  candidate: SearchCandidate,
+  params: PipelineStrategyParams
+): string | null {
+  const customDomains = (params.blockedDomains || '')
+    .split(/[,\n\s]+/)
+    .map((d) => d.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+    .filter(Boolean);
+  const blockedList = Array.from(new Set([...DEFAULT_WATERMARK_DOMAINS, ...customDomains]));
+  const host = candidate.domain.toLowerCase();
+  for (const blocked of blockedList) {
+    if (host === blocked || host.endsWith(`.${blocked}`)) {
+      return `watermark_blocked_domain (${blocked})`;
+    }
+  }
+
+  if (params.blockStockKeywords !== false) {
+    const haystack = `${candidate.url} ${candidate.title}`.toLowerCase();
+    const stockMatch = haystack.match(
+      /(shutterstock|alamy|123rf|gettyimages|istockphoto|dreamstime|depositphotos|bigstock|vecteezy|watermarked|stock-photo-preview|comp-image)/
+    );
+    if (stockMatch) {
+      return `watermark_stock_keyword (${stockMatch[1]})`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Pixel-level watermark / text-overlay heuristic:
+ * Detects high-density semi-transparent watermark grids across the center
+ * or solid text caption banners glued onto the bottom edge of stock previews.
+ */
+async function detectPixelWatermarkOverlay(buf: Buffer): Promise<string | null> {
+  try {
+    const { data, info } = await sharp(buf)
+      .rotate()
+      .greyscale()
+      .resize(256, 256, { fit: 'fill' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const w = info.width;
+    const h = info.height;
+    if (w < 64 || h < 64) return null;
+
+    // 1. Bottom strip caption banner check (e.g., alamy / stock ID footer bar)
+    let bottomHighContrastEdges = 0;
+    let bottomUniformDarkOrWhite = 0;
+    const stripTop = Math.floor(h * 0.87);
+    const stripPixels = (h - stripTop) * w;
+    for (let y = stripTop; y < h; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const idx = y * w + x;
+        const val = data[idx];
+        const grad = Math.abs(data[idx + 1] - data[idx - 1]);
+        if (grad > 70) bottomHighContrastEdges++;
+        if (val < 18 || val > 240) bottomUniformDarkOrWhite++;
+      }
+    }
+    const stripUniformRatio = bottomUniformDarkOrWhite / Math.max(1, stripPixels);
+    const stripEdgeRatio = bottomHighContrastEdges / Math.max(1, stripPixels);
+    if (stripUniformRatio > 0.72 && stripEdgeRatio > 0.04 && stripEdgeRatio < 0.35) {
+      return 'watermark_footer_banner_detected';
+    }
+
+    // 2. Repeated diagonal / mid-frame crisp bright watermark strokes
+    let centerBurstCount = 0;
+    let centerTotal = 0;
+    for (let y = Math.floor(h * 0.25); y < Math.floor(h * 0.75); y += 2) {
+      for (let x = Math.floor(w * 0.2); x < Math.floor(w * 0.8); x += 2) {
+        const idx = y * w + x;
+        const dx = Math.abs(data[idx + 1] - data[idx - 1]);
+        const dy = Math.abs(data[idx + w] - data[idx - w]);
+        const diag = Math.abs(data[idx + w + 1] - data[idx - w - 1]);
+        centerTotal++;
+        // Semi-transparent white text watermark overlay typically creates thin sharp 1-2px bright steps
+        if (diag > 28 && dx > 22 && dy > 22 && data[idx] > 185 && data[idx] < 248) {
+          centerBurstCount++;
+        }
+      }
+    }
+    const burstRatio = centerBurstCount / Math.max(1, centerTotal);
+    if (burstRatio > 0.16) {
+      return `watermark_overlay_pattern (${(burstRatio * 100).toFixed(1)}%)`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function evaluateCandidate(
   candidate: SearchCandidate,
   params: PipelineStrategyParams,
@@ -1145,6 +1285,30 @@ export async function evaluateCandidate(
     .update(candidate.url)
     .digest('hex')
     .slice(0, 10)}.jpg`;
+
+  if (stageFlags.watermarkFilterEnabled) {
+    const metaReject = checkCandidateWatermarkMetadata(candidate, params);
+    if (metaReject) {
+      return {
+        sourceUrl: candidate.url,
+        sourceDomain: candidate.domain,
+        previewUrl: candidate.thumbUrl,
+        filename: safeName,
+        width: candidate.width,
+        height: candidate.height,
+        blurScore: 0,
+        samScore: 0,
+        samMaskAreaRatio: 0,
+        bbox: [0, 0, 0, 0],
+        labelClass: params.targetClass,
+        qualityStatus: 'rejected',
+        rejectReason: metaReject,
+        verifierMode: 'none',
+        buffer: null,
+        yoloLabel: '',
+      };
+    }
+  }
 
   const downloadCandidateImage = async (rawTargetUrl: string): Promise<Buffer | null> => {
     if (abortSignal?.aborted) return null;
@@ -1375,11 +1539,131 @@ export async function evaluateCandidate(
     throw new Error('Pipeline terminated by user.');
   }
 
+  if (stageFlags.watermarkFilterEnabled && params.detectWatermarkOverlay !== false) {
+    const pixelWatermarkReason = await detectPixelWatermarkOverlay(normalizedJpeg);
+    if (pixelWatermarkReason) {
+      return {
+        sourceUrl: candidate.url,
+        sourceDomain: candidate.domain,
+        previewUrl: candidate.thumbUrl,
+        filename: safeName,
+        width: origW,
+        height: origH,
+        blurScore,
+        samScore: 0,
+        samMaskAreaRatio: 0,
+        bbox: [0, 0, 0, 0],
+        labelClass: params.targetClass,
+        qualityStatus: 'rejected',
+        rejectReason: pixelWatermarkReason,
+        verifierMode: 'none',
+        buffer: null,
+        yoloLabel: '',
+      };
+    }
+  }
+
   const detectorMode = params.detectorMode || 'local_python_worker';
   let rawBBox: [number, number, number, number] = [0, 0, 0, 0];
   let samScore = 0;
   let areaRatio = 0;
   let verifierMode: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none' = 'none';
+  let borderlineForReview = false;
+  let borderlineReason: string | null = null;
+
+  const evaluateActiveLearningBorderline = async (
+    currentScore: number,
+    currentArea: number,
+    currentBBox: [number, number, number, number],
+    currentRejectReason: string | null
+  ): Promise<{
+    action: 'pass' | 'review' | 'reject';
+    score: number;
+    area: number;
+    bbox: [number, number, number, number];
+    verifier: 'local_python_worker' | 'colab_sam3_cuda' | 'gemini_vision' | 'none';
+    reason: string | null;
+  }> => {
+    if (!stageFlags.activeLearningEnabled) {
+      return {
+        action: 'reject',
+        score: currentScore,
+        area: currentArea,
+        bbox: currentBBox,
+        verifier: verifierMode,
+        reason: currentRejectReason,
+      };
+    }
+
+    const reviewMin = Math.max(
+      0.15,
+      Math.min(params.samConfidenceThreshold - 0.02, Number(params.reviewMinConfidence ?? 0.4))
+    );
+    const hasBBox = currentBBox[2] > 0.02 && currentBBox[3] > 0.02;
+    const isBorderline =
+      hasBBox &&
+      currentScore >= reviewMin &&
+      currentScore < params.samConfidenceThreshold &&
+      currentArea >= params.minAreaRatio * 0.7 &&
+      currentArea <= Math.min(0.98, params.maxAreaRatio + 0.08);
+
+    if (!isBorderline) {
+      return {
+        action: 'reject',
+        score: currentScore,
+        area: currentArea,
+        bbox: currentBBox,
+        verifier: verifierMode,
+        reason: currentRejectReason,
+      };
+    }
+
+    // Optional secondary Gemini Vision verifier on borderline SAM scores
+    if (
+      params.secondaryVerifyGemini !== false &&
+      process.env.GEMINI_API_KEY &&
+      detectorMode !== 'gemini_vision'
+    ) {
+      const gem = await verifyWithGeminiVision(
+        normalizedJpeg,
+        'image/jpeg',
+        params.targetClass
+      );
+      if (gem.ok && gem.containsObject && gem.isSharpAndClean) {
+        const gemArea = Math.round(gem.bbox[2] * gem.bbox[3] * 1000) / 1000;
+        if (gem.confidence >= params.samConfidenceThreshold) {
+          return {
+            action: 'pass',
+            score: Math.round(gem.confidence * 1000) / 1000,
+            area: gemArea,
+            bbox: gem.bbox,
+            verifier: 'gemini_vision',
+            reason: null,
+          };
+        }
+      }
+    }
+
+    if (params.queueBorderlineForReview !== false) {
+      return {
+        action: 'review',
+        score: currentScore,
+        area: currentArea,
+        bbox: currentBBox,
+        verifier: verifierMode,
+        reason: `active_learning_review (score=${currentScore.toFixed(2)} in ${reviewMin.toFixed(2)}–${params.samConfidenceThreshold.toFixed(2)})`,
+      };
+    }
+
+    return {
+      action: 'reject',
+      score: currentScore,
+      area: currentArea,
+      bbox: currentBBox,
+      verifier: verifierMode,
+      reason: currentRejectReason,
+    };
+  };
 
   if (stageFlags.samEnabled) {
     if (detectorMode === 'local_python_worker') {
@@ -1402,24 +1686,40 @@ export async function evaluateCandidate(
       rawBBox = localRes.bbox;
 
       if (!localRes.passed) {
-        return {
-          sourceUrl: candidate.url,
-          sourceDomain: candidate.domain,
-          previewUrl: candidate.thumbUrl,
-          filename: safeName,
-          width: origW,
-          height: origH,
-          blurScore,
+        const alRes = await evaluateActiveLearningBorderline(
           samScore,
-          samMaskAreaRatio: areaRatio,
-          bbox: rawBBox,
-          labelClass: params.targetClass,
-          qualityStatus: 'rejected',
-          rejectReason: localRes.rejectReason || 'sam3_quality_gate_rejected',
-          verifierMode,
-          buffer: null,
-          yoloLabel: '',
-        };
+          areaRatio,
+          rawBBox,
+          localRes.rejectReason || 'sam3_quality_gate_rejected'
+        );
+        if (alRes.action === 'reject') {
+          return {
+            sourceUrl: candidate.url,
+            sourceDomain: candidate.domain,
+            previewUrl: candidate.thumbUrl,
+            filename: safeName,
+            width: origW,
+            height: origH,
+            blurScore,
+            samScore,
+            samMaskAreaRatio: areaRatio,
+            bbox: rawBBox,
+            labelClass: params.targetClass,
+            qualityStatus: 'rejected',
+            rejectReason: alRes.reason,
+            verifierMode,
+            buffer: null,
+            yoloLabel: '',
+          };
+        }
+        samScore = alRes.score;
+        areaRatio = alRes.area;
+        rawBBox = alRes.bbox;
+        verifierMode = alRes.verifier;
+        if (alRes.action === 'review') {
+          borderlineForReview = true;
+          borderlineReason = alRes.reason;
+        }
       }
     } else if (detectorMode === 'colab_sam3_cuda') {
       if (!params.colabWorkerUrl) {
@@ -1443,24 +1743,40 @@ export async function evaluateCandidate(
       rawBBox = remote.bbox;
 
       if (!remote.ok) {
-        return {
-          sourceUrl: candidate.url,
-          sourceDomain: candidate.domain,
-          previewUrl: candidate.thumbUrl,
-          filename: safeName,
-          width: origW,
-          height: origH,
-          blurScore,
+        const alRes = await evaluateActiveLearningBorderline(
           samScore,
-          samMaskAreaRatio: areaRatio,
-          bbox: rawBBox,
-          labelClass: params.targetClass,
-          qualityStatus: 'rejected',
-          rejectReason: remote.rejectReason || 'sam3_quality_gate_rejected',
-          verifierMode,
-          buffer: null,
-          yoloLabel: '',
-        };
+          areaRatio,
+          rawBBox,
+          remote.rejectReason || 'sam3_quality_gate_rejected'
+        );
+        if (alRes.action === 'reject') {
+          return {
+            sourceUrl: candidate.url,
+            sourceDomain: candidate.domain,
+            previewUrl: candidate.thumbUrl,
+            filename: safeName,
+            width: origW,
+            height: origH,
+            blurScore,
+            samScore,
+            samMaskAreaRatio: areaRatio,
+            bbox: rawBBox,
+            labelClass: params.targetClass,
+            qualityStatus: 'rejected',
+            rejectReason: alRes.reason,
+            verifierMode,
+            buffer: null,
+            yoloLabel: '',
+          };
+        }
+        samScore = alRes.score;
+        areaRatio = alRes.area;
+        rawBBox = alRes.bbox;
+        verifierMode = alRes.verifier;
+        if (alRes.action === 'review') {
+          borderlineForReview = true;
+          borderlineReason = alRes.reason;
+        }
       }
     } else {
       // Explicit Gemini Vision object detection mode (no dummy fallback)
@@ -1505,24 +1821,36 @@ export async function evaluateCandidate(
       }
 
       if (rejectReason) {
-        return {
-          sourceUrl: candidate.url,
-          sourceDomain: candidate.domain,
-          previewUrl: candidate.thumbUrl,
-          filename: safeName,
-          width: origW,
-          height: origH,
-          blurScore,
+        const alRes = await evaluateActiveLearningBorderline(
           samScore,
-          samMaskAreaRatio: areaRatio,
-          bbox: rawBBox,
-          labelClass: params.targetClass,
-          qualityStatus: 'rejected',
-          rejectReason,
-          verifierMode,
-          buffer: null,
-          yoloLabel: '',
-        };
+          areaRatio,
+          rawBBox,
+          rejectReason
+        );
+        if (alRes.action === 'reject') {
+          return {
+            sourceUrl: candidate.url,
+            sourceDomain: candidate.domain,
+            previewUrl: candidate.thumbUrl,
+            filename: safeName,
+            width: origW,
+            height: origH,
+            blurScore,
+            samScore,
+            samMaskAreaRatio: areaRatio,
+            bbox: rawBBox,
+            labelClass: params.targetClass,
+            qualityStatus: 'rejected',
+            rejectReason: alRes.reason,
+            verifierMode,
+            buffer: null,
+            yoloLabel: '',
+          };
+        }
+        if (alRes.action === 'review') {
+          borderlineForReview = true;
+          borderlineReason = alRes.reason;
+        }
       }
     }
   }
@@ -1590,10 +1918,173 @@ export async function evaluateCandidate(
     samMaskAreaRatio: finalAreaRatio,
     bbox: finalBBox,
     labelClass: params.targetClass,
-    qualityStatus: 'passed',
-    rejectReason: null,
+    qualityStatus: borderlineForReview ? 'review' : 'passed',
+    rejectReason: borderlineForReview ? borderlineReason : null,
     verifierMode,
     buffer: finalBuffer,
     yoloLabel,
   };
+}
+
+/**
+ * Generates real Sharp-transformed augmented dataset variants (horizontal flip,
+ * brightness/contrast jitter, slight rotation) with exact normalized YOLO bbox remapping.
+ */
+export async function generateAugmentedVariants(
+  base: EvaluatedCandidate,
+  params: PipelineStrategyParams
+): Promise<EvaluatedCandidate[]> {
+  if (base.qualityStatus !== 'passed' || !base.buffer) return [];
+
+  const ops: Array<'flip' | 'bright' | 'rotate'> = [];
+  if (params.augmentFlip !== false) ops.push('flip');
+  if (params.augmentBrightness !== false) ops.push('bright');
+  if (params.augmentRotate === true) ops.push('rotate');
+  if (ops.length === 0) return [];
+
+  const maxVariants = Math.max(1, Math.min(3, Number(params.augmentMultiplier ?? 2)));
+  const chosenOps = ops.slice(0, maxVariants);
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  const [cx, cy, bw, bh] = base.bbox;
+  const hasBBox = base.verifierMode !== 'none' && bw > 0 && bh > 0;
+  const results: EvaluatedCandidate[] = [];
+
+  for (const op of chosenOps) {
+    try {
+      let augBuffer: Buffer;
+      let augBBox: [number, number, number, number] = [...base.bbox];
+
+      if (op === 'flip') {
+        augBuffer = await sharp(base.buffer).flop().jpeg({ quality: 92 }).toBuffer();
+        if (hasBBox) {
+          augBBox = [clamp(1 - cx, 0.01, 0.99), cy, bw, bh];
+        }
+      } else if (op === 'bright') {
+        augBuffer = await sharp(base.buffer)
+          .modulate({ brightness: 1.12, saturation: 1.08 })
+          .linear(1.06, -4)
+          .jpeg({ quality: 92 })
+          .toBuffer();
+      } else {
+        const angleDeg = 7;
+        const rad = (angleDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad);
+        const sinA = Math.sin(rad);
+        augBuffer = await sharp(base.buffer)
+          .rotate(angleDeg, { background: { r: 114, g: 114, b: 114 } })
+          .resize(base.width, base.height, {
+            fit: 'cover',
+            position: 'centre',
+          })
+          .jpeg({ quality: 92 })
+          .toBuffer();
+
+        if (hasBBox) {
+          const corners = [
+            [cx - bw / 2 - 0.5, cy - bh / 2 - 0.5],
+            [cx + bw / 2 - 0.5, cy - bh / 2 - 0.5],
+            [cx - bw / 2 - 0.5, cy + bh / 2 - 0.5],
+            [cx + bw / 2 - 0.5, cy + bh / 2 - 0.5],
+          ];
+          let minX = 1;
+          let maxX = 0;
+          let minY = 1;
+          let maxY = 0;
+          for (const [rx, ry] of corners) {
+            const nx = clamp(rx * cosA - ry * sinA + 0.5, 0.01, 0.99);
+            const ny = clamp(rx * sinA + ry * cosA + 0.5, 0.01, 0.99);
+            if (nx < minX) minX = nx;
+            if (nx > maxX) maxX = nx;
+            if (ny < minY) minY = ny;
+            if (ny > maxY) maxY = ny;
+          }
+          augBBox = [
+            (minX + maxX) / 2,
+            (minY + maxY) / 2,
+            clamp(maxX - minX, 0.02, 0.98),
+            clamp(maxY - minY, 0.02, 0.98),
+          ];
+        }
+      }
+
+      const augArea =
+        hasBBox && augBBox[2] > 0 && augBBox[3] > 0
+          ? Math.round(augBBox[2] * augBBox[3] * 1000) / 1000
+          : 0;
+      const augYolo =
+        hasBBox && augBBox[2] > 0 && augBBox[3] > 0
+          ? `0 ${augBBox[0].toFixed(6)} ${augBBox[1].toFixed(6)} ${augBBox[2].toFixed(6)} ${augBBox[3].toFixed(6)}\n`
+          : '';
+
+      results.push({
+        ...base,
+        filename: base.filename.replace(/\.jpg$/i, `_aug_${op}.jpg`),
+        bbox: augBBox,
+        samMaskAreaRatio: augArea,
+        buffer: augBuffer,
+        yoloLabel: augYolo,
+      });
+    } catch {
+      // Skip individual augmentation failure cleanly
+    }
+  }
+  return results;
+}
+
+/**
+ * Deterministic proportional train/val/test assignment for zero-indexed passed sample `idx`.
+ */
+export function assignDatasetSplit(
+  idx: number,
+  trainRatio = 80,
+  valRatio = 15,
+  testRatio = 5
+): 'train' | 'val' | 'test' {
+  const t = Math.max(0, Number(trainRatio) || 0);
+  const v = Math.max(0, Number(valRatio) || 0);
+  const te = Math.max(0, Number(testRatio) || 0);
+  const total = t + v + te;
+  if (total <= 0) return 'train';
+
+  // Cumulative proportional threshold matching across every 20/100 step window
+  const cycle = Math.max(1, Math.round(total));
+  const pos = idx % cycle;
+  const valStep = v > 0 ? Math.max(1, Math.round(cycle * (v / total))) : 0;
+  const testStep = te > 0 ? Math.max(1, Math.round(cycle * (te / total))) : 0;
+  const trainCount = Math.max(0, cycle - valStep - testStep);
+
+  // Interleave val and test evenly rather than dumping all at the very end of small runs
+  if (te > 0 && pos === cycle - 1) return 'test';
+  if (testStep > 1 && pos % Math.max(2, Math.floor(cycle / testStep)) === Math.max(1, Math.floor(cycle / testStep) - 1)) {
+    return 'test';
+  }
+  if (valStep > 0 && pos >= trainCount && pos < trainCount + valStep) {
+    return 'val';
+  }
+  return 'train';
+}
+
+export function buildYoloDataYaml(targetClass: string, splitEnabled: boolean): string {
+  const safeClass = targetClass.replace(/'/g, "''").trim() || 'object';
+  if (splitEnabled) {
+    return [
+      'path: .',
+      'train: train/images',
+      'val: val/images',
+      'test: test/images',
+      '',
+      'nc: 1',
+      `names: ['${safeClass}']`,
+      '',
+    ].join('\n');
+  }
+  return [
+    'path: .',
+    'train: images',
+    'val: images',
+    '',
+    'nc: 1',
+    `names: ['${safeClass}']`,
+    '',
+  ].join('\n');
 }

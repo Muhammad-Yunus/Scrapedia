@@ -69,13 +69,25 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   const [versionInputFor, setVersionInputFor] = useState<number | null>(null);
   const [newVersionText, setNewVersionText] = useState('');
 
-  // Optional Stage Toggles (let user skip SAM 3.1 gating, Quality Gate, etc.)
+  // Optional Stage Toggles (let user skip or enable optional pipeline nodes)
+  const [includeWatermarkFilter, setIncludeWatermarkFilter] = useState(false);
   const [includePreprocess, setIncludePreprocess] = useState(true);
   const [includeLoop, setIncludeLoop] = useState(true);
   const [includeSam, setIncludeSam] = useState(true);
   const [includeQualityGate, setIncludeQualityGate] = useState(true);
+  const [includeActiveLearning, setIncludeActiveLearning] = useState(false);
+  const [reviewMinConfidence, setReviewMinConfidence] = useState(0.4);
+  const [includeAugmentation, setIncludeAugmentation] = useState(false);
+  const [augmentMultiplier, setAugmentMultiplier] = useState(2);
   const [includeYoloPack, setIncludeYoloPack] = useState(true);
+  const [includeDatasetSplit, setIncludeDatasetSplit] = useState(false);
+  const [trainRatio, setTrainRatio] = useState(80);
+  const [valRatio, setValRatio] = useState(15);
+  const [testRatio, setTestRatio] = useState(5);
   const [includeRustfsUpload, setIncludeRustfsUpload] = useState(true);
+  const [includeArchiveExport, setIncludeArchiveExport] = useState(false);
+  const [huggingfaceDatasetRepo, setHuggingfaceDatasetRepo] = useState('');
+  const [exportWebhookUrl, setExportWebhookUrl] = useState('');
 
   // Project Setup & Flow Generator Form State
   const [name, setName] = useState('Forklift Object Detection');
@@ -137,12 +149,24 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       setTargetCount(preset.targetCount);
       setStrategyMode(preset.strategyMode);
     }
+    setIncludeWatermarkFilter(false);
     setIncludePreprocess(true);
     setIncludeLoop(true);
     setIncludeSam(true);
     setIncludeQualityGate(true);
+    setIncludeActiveLearning(false);
+    setReviewMinConfidence(0.4);
+    setIncludeAugmentation(false);
+    setAugmentMultiplier(2);
     setIncludeYoloPack(true);
+    setIncludeDatasetSplit(false);
+    setTrainRatio(80);
+    setValRatio(15);
+    setTestRatio(5);
     setIncludeRustfsUpload(true);
+    setIncludeArchiveExport(false);
+    setHuggingfaceDatasetRepo('');
+    setExportWebhookUrl('');
     setWizardStep(1);
     setRustfsBucket(defaultRustfsBucket || 'scrapedia-datasets');
     setVersion('v1');
@@ -183,12 +207,24 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
         annotationFormat,
         rustfsBucket: rustfsBucket.trim() || defaultRustfsBucket || 'scrapedia-datasets',
         version: cleanVersion,
+        includeWatermarkFilter,
         includePreprocess,
         includeLoop,
         includeSam,
         includeQualityGate,
+        includeActiveLearning,
+        reviewMinConfidence,
+        includeAugmentation,
+        augmentMultiplier,
         includeYoloPack,
+        includeDatasetSplit,
+        trainRatio,
+        valRatio,
+        testRatio,
         includeRustfsUpload,
+        includeArchiveExport,
+        huggingfaceDatasetRepo: huggingfaceDatasetRepo.trim() || undefined,
+        exportWebhookUrl: exportWebhookUrl.trim() || undefined,
       });
 
       const nodesWithRuntimeToken =
@@ -223,12 +259,24 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
           samModel,
           samConfidenceThreshold,
           annotationFormat,
+          includeWatermarkFilter,
           includePreprocess,
           includeLoop,
           includeSam,
           includeQualityGate,
+          includeActiveLearning,
+          reviewMinConfidence,
+          includeAugmentation,
+          augmentMultiplier,
           includeYoloPack,
+          includeDatasetSplit,
+          trainRatio,
+          valRatio,
+          testRatio,
           includeRustfsUpload,
+          includeArchiveExport,
+          huggingfaceDatasetRepo: huggingfaceDatasetRepo.trim() || undefined,
+          exportWebhookUrl: exportWebhookUrl.trim() || undefined,
         },
       });
       setWizardOpen(false);
@@ -877,6 +925,26 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       )}
                     </div>
 
+                    {/* Optional Watermark & Stock Domain Filter Node */}
+                    <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-2">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="text-[13px] font-semibold text-zinc-900">
+                            Tambahkan Node Watermark &amp; Text Filter
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500">
+                            Menyaring gambar stok ber-watermark (Alamy, 123RF, Shutterstock, Getty) &amp; overlay teks sebelum deteksi SAM 3.1.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={includeWatermarkFilter}
+                          onChange={(e) => setIncludeWatermarkFilter(e.target.checked)}
+                          className="w-4 h-4 accent-[#111214] cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
                     {/* Optional OpenCV Preprocess Node */}
                     <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
                       <label className="flex items-center justify-between gap-3 cursor-pointer">
@@ -1160,12 +1228,86 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {/* Optional Active Learning Review Gate Node */}
+                    <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="text-[13px] font-semibold text-zinc-900">
+                            Tambahkan Node Active Learning Gate (Review Perbatasan)
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500">
+                            Sampel dengan skor di bawah threshold ({reviewMinConfidence.toFixed(2)} – {samConfidenceThreshold.toFixed(2)}) dikirim ke antrean kurasi manual di Gallery atau verifier sekunder.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={includeActiveLearning}
+                          onChange={(e) => setIncludeActiveLearning(e.target.checked)}
+                          className="w-4 h-4 accent-[#111214] cursor-pointer"
+                        />
+                      </label>
+
+                      {includeActiveLearning && (
+                        <div className="pt-2 border-t border-black/[0.05]">
+                          <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                            Borderline Review Floor ({reviewMinConfidence.toFixed(2)})
+                          </label>
+                          <input
+                            type="range"
+                            min={0.15}
+                            max={Math.max(0.2, samConfidenceThreshold - 0.02)}
+                            step={0.02}
+                            value={reviewMinConfidence}
+                            onChange={(e) => setReviewMinConfidence(Number(e.target.value))}
+                            className="w-full accent-[#111214]"
+                          />
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 
                 {/* STEP 4: Export, Storage & Flow Review */}
                 {wizardStep === 4 && (
                   <div className="space-y-4">
+                    {/* Optional Data Augmentation Node */}
+                    <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="text-[13px] font-semibold text-zinc-900">
+                            Tambahkan Node Data Augmentation (Flip, Jitter &amp; Remap BBox)
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500">
+                            Menggandakan variasi dataset yang lolos dengan remap koordinat bounding box otomatis.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={includeAugmentation}
+                          onChange={(e) => setIncludeAugmentation(e.target.checked)}
+                          className="w-4 h-4 accent-[#111214] cursor-pointer"
+                        />
+                      </label>
+
+                      {includeAugmentation && (
+                        <div className="pt-2 border-t border-black/[0.05]">
+                          <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                            Extra Augmented Variants per Image
+                          </label>
+                          <select
+                            value={augmentMultiplier}
+                            onChange={(e) => setAugmentMultiplier(Number(e.target.value))}
+                            className="w-full bg-white rounded-xl px-2.5 py-2 text-[12.5px] border border-black/[0.06]"
+                          >
+                            <option value={1}>+1 Variant (Horizontal Flip)</option>
+                            <option value={2}>+2 Variants (Flip + Brightness/Contrast)</option>
+                            <option value={3}>+3 Variants (Flip + Brightness + Slight Rotation)</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
                     {/* Optional YOLO/COCO Pack Node */}
                     <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
                       <label className="flex items-center justify-between gap-3 cursor-pointer">
@@ -1201,6 +1343,70 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                             <option value="coco_json">COCO JSON (instances.json)</option>
                             <option value="both">Both (YOLO + COCO)</option>
                           </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Optional Train / Val / Test Split Node */}
+                    <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="text-[13px] font-semibold text-zinc-900">
+                            Tambahkan Node Train / Val / Test Split + data.yaml
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500">
+                            Membagi dataset otomatis ke folder <span className="font-mono">train/</span>, <span className="font-mono">val/</span>, <span className="font-mono">test/</span> dan membuat file <span className="font-mono">data.yaml</span>.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={includeDatasetSplit}
+                          onChange={(e) => setIncludeDatasetSplit(e.target.checked)}
+                          className="w-4 h-4 accent-[#111214] cursor-pointer"
+                        />
+                      </label>
+
+                      {includeDatasetSplit && (
+                        <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-black/[0.05]">
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                              Train %
+                            </label>
+                            <input
+                              type="number"
+                              min={10}
+                              max={95}
+                              value={trainRatio}
+                              onChange={(e) => setTrainRatio(Number(e.target.value))}
+                              className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                              Val %
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={60}
+                              value={valRatio}
+                              onChange={(e) => setValRatio(Number(e.target.value))}
+                              className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                              Test %
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={60}
+                              value={testRatio}
+                              onChange={(e) => setTestRatio(Number(e.target.value))}
+                              className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1249,6 +1455,55 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       )}
                     </div>
 
+                    {/* Optional Archive & Export Packager Node */}
+                    <div className="p-4 rounded-2xl border border-black/[0.07] bg-[#FAFAFA] space-y-3">
+                      <label className="flex items-center justify-between gap-3 cursor-pointer">
+                        <div>
+                          <div className="text-[13px] font-semibold text-zinc-900">
+                            Tambahkan Node Archive / Export Packager (.zip / HF / Webhook)
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500">
+                            Mengemas dataset final ke arsip <span className="font-mono">.zip</span> siap training dan/atau push ke Hugging Face / Webhook.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={includeArchiveExport}
+                          onChange={(e) => setIncludeArchiveExport(e.target.checked)}
+                          className="w-4 h-4 accent-[#111214] cursor-pointer"
+                        />
+                      </label>
+
+                      {includeArchiveExport && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-black/[0.05]">
+                          <div>
+                            <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                              HF Dataset Repo (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={huggingfaceDatasetRepo}
+                              onChange={(e) => setHuggingfaceDatasetRepo(e.target.value)}
+                              placeholder="username/forklift-dataset"
+                              className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                              Export Webhook URL (Optional)
+                            </label>
+                            <input
+                              type="url"
+                              value={exportWebhookUrl}
+                              onChange={(e) => setExportWebhookUrl(e.target.value)}
+                              placeholder="https://hooks.example.com/scrapedia"
+                              className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     {/* Live Preview of Generated Flow Nodes */}
                     <div className="p-4 rounded-2xl bg-[#FAF8F2] border border-black/[0.07] space-y-2">
                       <div className="text-[12px] font-semibold text-zinc-900">
@@ -1258,12 +1513,17 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         {[
                           'Image Search',
                           'Extract & Fetch',
+                          ...(includeWatermarkFilter ? ['Watermark Filter'] : []),
                           ...(includePreprocess ? ['OpenCV Crop'] : []),
                           ...(includeSam ? ['SAM 3.1 Detect'] : []),
                           ...(includeQualityGate ? ['Quality Gate'] : []),
+                          ...(includeActiveLearning ? ['Active Learning'] : []),
                           ...(includeLoop ? ['Loop Strategy'] : []),
+                          ...(includeAugmentation ? ['Data Augmentation'] : []),
                           ...(includeYoloPack ? ['YOLO Labels'] : []),
+                          ...(includeDatasetSplit ? ['Train/Val/Test Split'] : []),
                           ...(includeRustfsUpload ? ['RustFS Store'] : []),
+                          ...(includeArchiveExport ? ['Archive Export'] : []),
                         ].map((label, idx, arr) => (
                           <React.Fragment key={label}>
                             <span className="px-2.5 py-1 rounded-lg bg-white border border-black/[0.07] font-medium text-zinc-800">

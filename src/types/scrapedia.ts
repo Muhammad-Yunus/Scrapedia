@@ -1,12 +1,17 @@
 export type NodeKind =
   | 'image_search'
   | 'extract_fetch'
+  | 'watermark_filter'
   | 'opencv_preprocess'
   | 'sam_detect'
   | 'quality_gate'
+  | 'active_learning_gate'
+  | 'data_augmentation'
   | 'loop_strategy'
   | 'yolo_pack'
-  | 'rustfs_upload';
+  | 'dataset_split'
+  | 'rustfs_upload'
+  | 'archive_export';
 
 export type NodePalette = 'blush' | 'sky' | 'neutral' | 'sage' | 'lavender' | 'charcoal';
 
@@ -59,6 +64,31 @@ export interface NodeConfig {
   annotationFormat?: 'yolo_txt' | 'coco_json' | 'both';
   rustfsBucket?: string;
   rustfsPrefix?: string;
+  // Watermark & Text Filter
+  blockedDomains?: string;
+  blockStockKeywords?: boolean;
+  detectWatermarkOverlay?: boolean;
+  // Data Augmentation
+  augmentFlip?: boolean;
+  augmentBrightness?: boolean;
+  augmentRotate?: boolean;
+  augmentMultiplier?: number;
+  // Train / Val / Test Split
+  trainRatio?: number;
+  valRatio?: number;
+  testRatio?: number;
+  generateDataYaml?: boolean;
+  // Active Learning Gate
+  reviewMinConfidence?: number;
+  secondaryVerifyGemini?: boolean;
+  queueBorderlineForReview?: boolean;
+  // Archive / Export Packager
+  exportZip?: boolean;
+  uploadArchiveToRustfs?: boolean;
+  exportWebhookUrl?: string;
+  huggingfaceDatasetRepo?: string;
+  roboflowProject?: string;
+  roboflowApiKey?: string;
 }
 
 export interface FlowNode {
@@ -97,9 +127,10 @@ export interface DatasetItem {
   samMaskAreaRatio: number;
   bboxJson: [number, number, number, number];
   labelClass: string;
-  qualityStatus: 'passed' | 'rejected';
+  qualityStatus: 'passed' | 'rejected' | 'review';
   rejectReason: string | null;
   verifierMode?: DetectorMode | 'none';
+  splitGroup?: 'train' | 'val' | 'test' | null;
   rustfsObjectKey: string | null;
   previewUrl: string;
   createdAt: string;
@@ -150,8 +181,28 @@ export interface PipelineSummary {
     total: number;
     passed: number;
     rejected: number;
+    review?: number;
     uploaded: number;
   };
   createdAt?: string;
   updatedAt: string;
 }
+
+export interface AiHelpSuggestedChange {
+  nodeId?: string;
+  nodeKind: NodeKind;
+  action: 'update' | 'add';
+  subtitle?: string;
+  reason: string;
+  configPatch: Partial<NodeConfig>;
+}
+
+export interface AiHelpChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  suggestedChanges?: AiHelpSuggestedChange[];
+  applied?: boolean;
+  isError?: boolean;
+}
+

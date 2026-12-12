@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -10,9 +11,14 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { MODULE_CATALOG } from '../data/defaultPipeline';
-import { buildProjectRustfsPrefix } from '../data/defaultPipeline';
 import {
+  buildProjectRustfsPrefix,
+  DEFAULT_STOCK_BLOCKED_DOMAINS,
+  MODULE_CATALOG,
+} from '../data/defaultPipeline';
+import {
+  AiHelpChatMessage,
+  AiHelpSuggestedChange,
   CrawlMode,
   DetectorMode,
   EdgeColor,
@@ -20,12 +26,15 @@ import {
   FlowNode,
   NodeConfig,
   NodeKind,
+  RunMetrics,
   SamModelOption,
 } from '../types/scrapedia';
 import { renderNodeIcon } from './FlowCanvas';
 
 interface RightDrawerProps {
   nodes: FlowNode[];
+  edges: FlowEdge[];
+  metrics?: RunMetrics;
   selectedNode: FlowNode | null;
   selectedEdge: FlowEdge | null;
   onClearSelection: () => void;
@@ -40,6 +49,7 @@ interface RightDrawerProps {
   ) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<FlowEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
+  onApplyAiSuggestions?: (changes: AiHelpSuggestedChange[]) => void;
   projectName: string;
   activeVersion: string;
   targetClass: string;
@@ -53,6 +63,8 @@ interface RightDrawerProps {
 
 export const RightDrawer: React.FC<RightDrawerProps> = ({
   nodes,
+  edges,
+  metrics,
   selectedNode,
   selectedEdge,
   onClearSelection,
@@ -62,6 +74,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   onConnectNodes,
   onUpdateEdge,
   onDeleteEdge,
+  onApplyAiSuggestions,
   projectName,
   activeVersion,
   targetClass,
@@ -81,7 +94,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
 
   const [aiHelpOpen, setAiHelpOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
-  const [aiSuggestion, setAiSuggestion] = useState<string | null>(null);
+  const [aiMessages, setAiMessages] = useState<AiHelpChatMessage[]>([]);
   const [aiLoading, setAiLoading] = useState(false);
   const [workerTestMsg, setWorkerTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [workerTesting, setWorkerTesting] = useState(false);
@@ -261,21 +274,113 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   const flowControls = filteredModules.filter((m) => m.section === 'flow_control');
   const storages = filteredModules.filter((m) => m.section === 'storage');
 
-  const askAiHelp = async () => {
+  const askAiHelp = async (customPrompt?: string) => {
+    if (!authToken) {
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: `ai_err_${Date.now()}`,
+          role: 'assistant',
+          text: 'Silakan login terlebih dahulu untuk menggunakan AI Help.',
+          isError: true,
+        },
+      ]);
+      return;
+    }
+
+    const trimmedPrompt = (customPrompt ?? aiPrompt).trim();
+    const userLabel = trimmedPrompt || 'Audit pipeline aktif & sarankan optimasi';
+    const historySnapshot = aiMessages
+      .filter((m) => !m.isError)
+      .slice(-6)
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    setAiMessages((prev) => [
+      ...prev,
+      {
+        id: `usr_${Date.now()}`,
+        role: 'user',
+        text: userLabel,
+      },
+    ]);
+    if (customPrompt === undefined) {
+      setAiPrompt('');
+    }
     setAiLoading(true);
+
     try {
+      const safeNodesPayload = nodes.map((n) => {
+        const cfg = { ...(n.config || {}) };
+        delete cfg.hfToken;
+        delete cfg.roboflowApiKey;
+        return {
+          id: n.id,
+          kind: n.kind,
+          title: n.title,
+          subtitle: n.subtitle,
+          config: cfg,
+        };
+      });
+
       const resp = await fetch('/api/ai-help', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
         body: JSON.stringify({
+          projectName,
+          activeVersion,
           targetClass,
-          prompt: aiPrompt,
+          prompt: trimmedPrompt,
+          history: historySnapshot,
+          nodes: safeNodesPayload,
+          edges: edges.map((e) => ({
+            source: e.source,
+            target: e.target,
+            label: e.label,
+          })),
+          metrics,
         }),
       });
-      const data = (await resp.json()) as { suggestion?: string };
-      setAiSuggestion(data.suggestion || 'No suggestion returned.');
+      const data = (await resp.json()) as {
+        reply?: string;
+        suggestion?: string;
+        suggestedChanges?: AiHelpSuggestedChange[];
+        error?: string;
+      };
+      if (!resp.ok) {
+        setAiMessages((prev) => [
+          ...prev,
+          {
+            id: `ai_err_${Date.now()}`,
+            role: 'assistant',
+            text: data.error || `Request failed (HTTP ${resp.status}).`,
+            isError: true,
+          },
+        ]);
+        return;
+      }
+      const replyText = data.reply || data.suggestion || 'Tidak ada respons dari asisten.';
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: `ai_${Date.now()}`,
+          role: 'assistant',
+          text: replyText,
+          suggestedChanges: Array.isArray(data.suggestedChanges) ? data.suggestedChanges : [],
+        },
+      ]);
     } catch {
-      setAiSuggestion('Could not reach strategy assistant right now.');
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: `ai_err_${Date.now()}`,
+          role: 'assistant',
+          text: 'Tidak dapat menghubungi AI Pipeline Architect saat ini.',
+          isError: true,
+        },
+      ]);
     } finally {
       setAiLoading(false);
     }
@@ -1157,6 +1262,346 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 </div>
               )}
 
+              {selectedNode.kind === 'watermark_filter' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Blocked Stock Domains (comma/newline separated)
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={selectedNode.config.blockedDomains ?? DEFAULT_STOCK_BLOCKED_DOMAINS}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { blockedDomains: e.target.value })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[11.5px] font-mono text-zinc-900 border border-black/[0.06] focus:outline-none"
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Block Stock Keywords in URL/Title</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.blockStockKeywords !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { blockStockKeywords: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Detect Watermark Overlay Pixels</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.detectWatermarkOverlay !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          detectWatermarkOverlay: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Rejects stock preview watermarks (Alamy, 123RF, Shutterstock, Getty) and caption bars before running SAM 3.1 GPU detection.
+                  </p>
+                </div>
+              )}
+
+              {selectedNode.kind === 'active_learning_gate' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Borderline Min Confidence ({(selectedNode.config.reviewMinConfidence ?? 0.4).toFixed(2)})
+                    </label>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={0.75}
+                      step={0.02}
+                      value={selectedNode.config.reviewMinConfidence ?? 0.4}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { reviewMinConfidence: val },
+                          `Review >= ${val.toFixed(2)}`
+                        );
+                      }}
+                      className="w-full accent-zinc-900"
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">
+                      Secondary Verify via Gemini Vision
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.secondaryVerifyGemini !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          secondaryVerifyGemini: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">
+                      Queue Unresolved Borderline Samples
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.queueBorderlineForReview !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          queueBorderlineForReview: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Borderline detections below Quality Gate threshold are double-checked by Gemini Vision or queued in the Dataset Gallery Review tab for manual Approve / Reject curation.
+                  </p>
+                </div>
+              )}
+
+              {selectedNode.kind === 'data_augmentation' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Variants Per Passed Image (1–3)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3}
+                      value={selectedNode.config.augmentMultiplier ?? 2}
+                      onChange={(e) => {
+                        const mult = Math.max(1, Math.min(3, Number(e.target.value) || 1));
+                        onUpdateNodeConfig(
+                          selectedNode.id,
+                          { augmentMultiplier: mult },
+                          `+${mult}x Flip/Bright`
+                        );
+                      }}
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[13px] tabular-nums border border-black/[0.06]"
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Horizontal Flip + BBox Remap</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.augmentFlip !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { augmentFlip: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Brightness &amp; Contrast Jitter</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.augmentBrightness !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { augmentBrightness: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Light Rotation (±7° + BBox)</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.augmentRotate === true}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { augmentRotate: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {selectedNode.kind === 'dataset_split' && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                        Train %
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={selectedNode.config.trainRatio ?? 80}
+                        onChange={(e) => {
+                          const tr = Number(e.target.value) || 0;
+                          const va = selectedNode.config.valRatio ?? 15;
+                          const te = selectedNode.config.testRatio ?? 5;
+                          onUpdateNodeConfig(
+                            selectedNode.id,
+                            { trainRatio: tr },
+                            `${tr} / ${va} / ${te} split`
+                          );
+                        }}
+                        className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                        Val %
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={selectedNode.config.valRatio ?? 15}
+                        onChange={(e) => {
+                          const tr = selectedNode.config.trainRatio ?? 80;
+                          const va = Number(e.target.value) || 0;
+                          const te = selectedNode.config.testRatio ?? 5;
+                          onUpdateNodeConfig(
+                            selectedNode.id,
+                            { valRatio: va },
+                            `${tr} / ${va} / ${te} split`
+                          );
+                        }}
+                        className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                        Test %
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={selectedNode.config.testRatio ?? 5}
+                        onChange={(e) => {
+                          const tr = selectedNode.config.trainRatio ?? 80;
+                          const va = selectedNode.config.valRatio ?? 15;
+                          const te = Number(e.target.value) || 0;
+                          onUpdateNodeConfig(
+                            selectedNode.id,
+                            { testRatio: te },
+                            `${tr} / ${va} / ${te} split`
+                          );
+                        }}
+                        className="w-full bg-white rounded-xl px-2.5 py-1.5 text-[12.5px] tabular-nums border border-black/[0.06]"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Generate YOLO data.yaml</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.generateDataYaml !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { generateDataYaml: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Organizes outputs into <span className="font-mono">train/</span>,{' '}
+                    <span className="font-mono">val/</span>, and <span className="font-mono">test/</span> folders with <span className="font-mono">data.yaml</span>.
+                  </p>
+                </div>
+              )}
+
+              {selectedNode.kind === 'archive_export' && (
+                <div className="space-y-3">
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Package Ready-to-Train .zip</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.exportZip !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { exportZip: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 bg-white rounded-xl px-3 py-2 border border-black/[0.06] cursor-pointer">
+                    <span className="text-[12px] text-zinc-800">Upload Archive to RustFS</span>
+                    <input
+                      type="checkbox"
+                      checked={selectedNode.config.uploadArchiveToRustfs !== false}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          uploadArchiveToRustfs: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 accent-zinc-900 cursor-pointer"
+                    />
+                  </label>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Hugging Face Dataset Repo (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="username/forklift-yolo-dataset"
+                      value={selectedNode.config.huggingfaceDatasetRepo || ''}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, {
+                          huggingfaceDatasetRepo: e.target.value,
+                        })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Roboflow Project Slug (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="workspace/project-id"
+                        value={selectedNode.config.roboflowProject || ''}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, { roboflowProject: e.target.value })
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                        Roboflow API Key (Session Runtime Only)
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        placeholder="rf_..."
+                        value={selectedNode.config.roboflowApiKey || ''}
+                        onChange={(e) =>
+                          onUpdateNodeConfig(selectedNode.id, { roboflowApiKey: e.target.value })
+                        }
+                        className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-zinc-700 mb-1">
+                      Completion Webhook URL (Optional)
+                    </label>
+                    <input
+                      type="url"
+                      placeholder="https://hooks.example.com/scrapedia"
+                      value={selectedNode.config.exportWebhookUrl || ''}
+                      onChange={(e) =>
+                        onUpdateNodeConfig(selectedNode.id, { exportWebhookUrl: e.target.value })
+                      }
+                      className="w-full bg-white rounded-xl px-3 py-2 text-[12px] font-mono border border-black/[0.06]"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Connect node to another node on canvas */}
               <div className="pt-3 border-t border-black/[0.06] space-y-2">
                 <label className="block text-[11.5px] font-medium text-zinc-700">
@@ -1430,43 +1875,149 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
             </div>
           )}
 
-          {/* Inline AI Help Expansion */}
+          {/* Inline AI Help Expansion (Full Graph Context + Apply to Canvas) */}
           {aiHelpOpen && (
             <div className="mt-4 bg-white rounded-2xl p-3 border border-black/[0.06] space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-semibold text-zinc-900">
-                  Strategy & Threshold Helper
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setAiHelpOpen(false)}
-                  className="text-[11px] text-zinc-500 hover:text-zinc-900 cursor-pointer"
-                >
-                  Close
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="block text-[12px] font-semibold text-zinc-900 truncate">
+                    AI Pipeline Architect
+                  </span>
+                  <span className="block text-[10.5px] text-zinc-400 tabular-nums">
+                    Reads {nodes.length} nodes · {edges.length} edges
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {aiMessages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setAiMessages([])}
+                      className="text-[11px] text-zinc-400 hover:text-zinc-800 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setAiHelpOpen(false)}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-900 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
+
+              {aiMessages.length > 0 && (
+                <div className="max-h-[270px] overflow-y-auto scrapedia-scroll space-y-2 pr-0.5">
+                  {aiMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`rounded-xl p-2.5 text-[11.5px] leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'bg-[#111214] text-white ml-4'
+                          : msg.isError
+                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                            : 'bg-[#F8F9FA] text-zinc-700 border border-black/[0.05]'
+                      }`}
+                    >
+                      <div className="whitespace-pre-line">{msg.text}</div>
+
+                      {msg.role === 'assistant' &&
+                        msg.suggestedChanges &&
+                        msg.suggestedChanges.length > 0 && (
+                          <div className="mt-2.5 pt-2 border-t border-black/[0.06] space-y-1.5">
+                            <div className="text-[10.5px] font-semibold uppercase tracking-wide text-zinc-500">
+                              Recommended Canvas Changes ({msg.suggestedChanges.length})
+                            </div>
+                            {msg.suggestedChanges.map((chg, idx) => {
+                              const patchKeys = Object.entries(chg.configPatch || {})
+                                .slice(0, 3)
+                                .map(([k, v]) => `${k}: ${String(v)}`)
+                                .join(' · ');
+                              return (
+                                <div
+                                  key={`${msg.id}_chg_${idx}`}
+                                  className="bg-white rounded-lg p-2 border border-black/[0.06] space-y-0.5"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="text-[11px] font-semibold text-zinc-900">
+                                      {chg.action === 'add' ? '+ Add ' : 'Update '}
+                                      {chg.nodeKind}
+                                    </span>
+                                    {onApplyAiSuggestions && !msg.applied && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onApplyAiSuggestions([chg])}
+                                        className="px-2 py-0.5 rounded-md bg-[#F4F5F5] hover:bg-zinc-200 text-[10.5px] font-medium text-zinc-800 cursor-pointer shrink-0"
+                                      >
+                                        Apply
+                                      </button>
+                                    )}
+                                  </div>
+                                  <div className="text-[10.5px] text-zinc-500">{chg.reason}</div>
+                                  {patchKeys && (
+                                    <div className="text-[10px] font-mono text-zinc-400 truncate">
+                                      {patchKeys}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            {onApplyAiSuggestions && (
+                              <button
+                                type="button"
+                                disabled={msg.applied}
+                                onClick={() => {
+                                  onApplyAiSuggestions(msg.suggestedChanges || []);
+                                  setAiMessages((prev) =>
+                                    prev.map((m) =>
+                                      m.id === msg.id ? { ...m, applied: true } : m
+                                    )
+                                  );
+                                }}
+                                className={`w-full mt-1 py-1.5 px-3 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                  msg.applied
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 cursor-default'
+                                    : 'bg-[#111214] hover:bg-zinc-800 text-white'
+                                }`}
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                {msg.applied
+                                  ? 'Applied to Canvas'
+                                  : `Apply All (${msg.suggestedChanges.length}) to Canvas`}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="flex gap-1.5">
                 <input
                   type="text"
                   value={aiPrompt}
                   onChange={(e) => setAiPrompt(e.target.value)}
-                  placeholder={`Optimize "${targetClass}" scraping...`}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !aiLoading) {
+                      e.preventDefault();
+                      void askAiHelp();
+                    }
+                  }}
+                  placeholder={`Ask about "${targetClass}" flow...`}
                   className="flex-1 bg-[#F4F5F5] rounded-xl px-2.5 py-1.5 text-[12px] text-zinc-900 focus:outline-none"
                 />
                 <button
                   type="button"
                   disabled={aiLoading}
-                  onClick={askAiHelp}
+                  onClick={() => void askAiHelp()}
                   className="px-3 py-1.5 rounded-xl bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   {aiLoading ? '...' : 'Suggest'}
                 </button>
               </div>
-              {aiSuggestion && (
-                <div className="text-[11.5px] text-zinc-600 whitespace-pre-line leading-relaxed bg-[#F8F9FA] rounded-xl p-2.5">
-                  {aiSuggestion}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -1477,9 +2028,10 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
             <button
               type="button"
               onClick={() => {
-                setAiHelpOpen((v) => !v);
-                if (!aiSuggestion && !aiLoading) {
-                  void askAiHelp();
+                const nextOpen = !aiHelpOpen;
+                setAiHelpOpen(nextOpen);
+                if (nextOpen && aiMessages.length === 0 && !aiLoading) {
+                  void askAiHelp('');
                 }
               }}
               className="w-full bg-white/95 hover:bg-white rounded-full px-3.5 py-2 flex items-center justify-between transition-colors cursor-pointer"
@@ -1490,7 +2042,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 <span>Help</span>
               </span>
               <span className="bg-[#18181B] text-white text-[10px] font-medium px-2 py-0.5 rounded-full leading-tight">
-                beta
+                {geminiConfigured ? 'context' : 'beta'}
               </span>
             </button>
           </div>

@@ -35,6 +35,14 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     palette: 'sky',
   },
   {
+    kind: 'watermark_filter',
+    section: 'actions',
+    title: 'Watermark Filter',
+    description: 'Blocks stock domains & overlay watermarks before SAM detection.',
+    defaultSubtitle: 'Domain & overlay filter',
+    palette: 'blush',
+  },
+  {
     kind: 'opencv_preprocess',
     section: 'actions',
     title: 'OpenCV Preprocess',
@@ -59,6 +67,22 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     palette: 'blush',
   },
   {
+    kind: 'active_learning_gate',
+    section: 'flow_control',
+    title: 'Active Learning Gate',
+    description: 'Routes borderline confidence samples to review queue or secondary verifier.',
+    defaultSubtitle: 'Review 0.40–0.60',
+    palette: 'lavender',
+  },
+  {
+    kind: 'data_augmentation',
+    section: 'actions',
+    title: 'Data Augmentation',
+    description: 'Generates flip, brightness & rotated variants with bbox remap.',
+    defaultSubtitle: 'Flip · Jitter · Rot',
+    palette: 'sage',
+  },
+  {
     kind: 'loop_strategy',
     section: 'flow_control',
     title: 'Loop & Strategy',
@@ -75,6 +99,14 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     palette: 'lavender',
   },
   {
+    kind: 'dataset_split',
+    section: 'actions',
+    title: 'Train / Val / Test Split',
+    description: 'Splits dataset ratios and generates YOLO data.yaml config.',
+    defaultSubtitle: '80 / 15 / 5 · yaml',
+    palette: 'sky',
+  },
+  {
     kind: 'rustfs_upload',
     section: 'storage',
     title: 'RustFS Upload',
@@ -82,7 +114,18 @@ export const MODULE_CATALOG: CatalogModuleDef[] = [
     defaultSubtitle: 'Stream to S3',
     palette: 'charcoal',
   },
+  {
+    kind: 'archive_export',
+    section: 'storage',
+    title: 'Archive & Push Export',
+    description: 'Packages .zip dataset & pushes to Hugging Face, Roboflow, or Webhook.',
+    defaultSubtitle: 'ZIP · HF · Webhook',
+    palette: 'charcoal',
+  },
 ];
+
+export const DEFAULT_STOCK_BLOCKED_DOMAINS =
+  'alamy.com, 123rf.com, shutterstock.com, gettyimages.com, gettyimages.co.uk, istockphoto.com, dreamstime.com, depositphotos.com, stock.adobe.com, vecteezy.com, pond5.com, bigstockphoto.com, canstockphoto.com';
 
 export function slugifyProjectName(name: string): string {
   return (
@@ -124,24 +167,41 @@ export interface ProjectGeneratorInput {
   annotationFormat: 'yolo_txt' | 'coco_json' | 'both';
   rustfsBucket: string;
   version: string;
+  includeWatermarkFilter?: boolean;
   includePreprocess?: boolean;
   includeSam?: boolean;
   includeQualityGate?: boolean;
+  includeActiveLearning?: boolean;
+  includeAugmentation?: boolean;
   includeLoop?: boolean;
   includeYoloPack?: boolean;
+  includeDatasetSplit?: boolean;
   includeRustfsUpload?: boolean;
+  includeArchiveExport?: boolean;
+  trainRatio?: number;
+  valRatio?: number;
+  testRatio?: number;
+  augmentMultiplier?: number;
+  reviewMinConfidence?: number;
+  exportWebhookUrl?: string;
+  huggingfaceDatasetRepo?: string;
 }
 
 export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
   nodes: FlowNode[];
   edges: FlowEdge[];
 } {
+  const includeWatermarkFilter = input.includeWatermarkFilter === true;
   const includePreprocess = input.includePreprocess !== false;
   const includeSam = input.includeSam !== false;
   const includeQualityGate = input.includeQualityGate !== false;
+  const includeActiveLearning = input.includeActiveLearning === true;
+  const includeAugmentation = input.includeAugmentation === true;
   const includeLoop = input.includeLoop !== false;
   const includeYoloPack = input.includeYoloPack !== false;
+  const includeDatasetSplit = input.includeDatasetSplit === true;
   const includeRustfsUpload = input.includeRustfsUpload !== false;
+  const includeArchiveExport = input.includeArchiveExport === true;
 
   const prefix = buildProjectRustfsPrefix(input.name || input.targetClass, input.version || 'v1');
   const searchSub =
@@ -193,6 +253,21 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     },
   };
 
+  const watermarkNode: FlowNode = {
+    id: 'node_watermark',
+    kind: 'watermark_filter',
+    title: 'Watermark Filter',
+    subtitle: 'Stock & overlay block',
+    palette: 'blush',
+    x: 410,
+    y: 210,
+    config: {
+      blockedDomains: DEFAULT_STOCK_BLOCKED_DOMAINS,
+      blockStockKeywords: true,
+      detectWatermarkOverlay: true,
+    },
+  };
+
   const preprocessNode: FlowNode = {
     id: 'node_preprocess',
     kind: 'opencv_preprocess',
@@ -200,7 +275,7 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     subtitle: `${input.resizeWidth}px · Blur ${input.blurThreshold}`,
     palette: 'neutral',
     x: 410,
-    y: 238,
+    y: includeWatermarkFilter ? 350 : 238,
     config: {
       resizeWidth: input.resizeWidth,
       resizeHeight: input.resizeHeight,
@@ -209,6 +284,7 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     },
   };
 
+  const samY = includeWatermarkFilter ? 490 : 368;
   const samNode: FlowNode = {
     id: 'node_sam',
     kind: 'sam_detect',
@@ -216,7 +292,7 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     subtitle: samSubtitle,
     palette: 'sage',
     x: 245,
-    y: 368,
+    y: samY,
     config: {
       samModel: input.samModel,
       detectorMode: input.detectorMode,
@@ -233,8 +309,8 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     title: 'Loop Strategy',
     subtitle: `Target ${input.targetCount} imgs`,
     palette: 'lavender',
-    x: 530,
-    y: 368,
+    x: 560,
+    y: samY,
     config: {
       targetCount: input.targetCount,
       maxIterations: input.maxIterations,
@@ -242,6 +318,7 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     },
   };
 
+  const gateY = samY + 130;
   const gateNode: FlowNode = {
     id: 'node_gate',
     kind: 'quality_gate',
@@ -249,13 +326,47 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     subtitle: `Min score ${input.samConfidenceThreshold.toFixed(2)}`,
     palette: 'blush',
     x: 410,
-    y: 498,
+    y: gateY,
     config: {
       samConfidenceThreshold: input.samConfidenceThreshold,
       blurThreshold: input.blurThreshold,
     },
   };
 
+  const reviewMin = input.reviewMinConfidence ?? 0.4;
+  const activeLearningNode: FlowNode = {
+    id: 'node_active_learning',
+    kind: 'active_learning_gate',
+    title: 'Active Learning',
+    subtitle: `Review ${reviewMin.toFixed(2)}–${input.samConfidenceThreshold.toFixed(2)}`,
+    palette: 'lavender',
+    x: 615,
+    y: gateY,
+    config: {
+      reviewMinConfidence: reviewMin,
+      secondaryVerifyGemini: true,
+      queueBorderlineForReview: true,
+    },
+  };
+
+  const augY = gateY + 130;
+  const augmentNode: FlowNode = {
+    id: 'node_augment',
+    kind: 'data_augmentation',
+    title: 'Data Augment',
+    subtitle: `+${input.augmentMultiplier ?? 2}x Flip/Bright`,
+    palette: 'sage',
+    x: 245,
+    y: augY,
+    config: {
+      augmentFlip: true,
+      augmentBrightness: true,
+      augmentRotate: true,
+      augmentMultiplier: input.augmentMultiplier ?? 2,
+    },
+  };
+
+  const packY = includeAugmentation ? augY + 130 : gateY + 130;
   const packNode: FlowNode = {
     id: 'node_pack',
     kind: 'yolo_pack',
@@ -268,9 +379,28 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
           : 'Export bbox txt',
     palette: 'lavender',
     x: 245,
-    y: 625,
+    y: packY,
     config: {
       annotationFormat: input.annotationFormat,
+    },
+  };
+
+  const trainR = input.trainRatio ?? 80;
+  const valR = input.valRatio ?? 15;
+  const testR = input.testRatio ?? 5;
+  const splitNode: FlowNode = {
+    id: 'node_split',
+    kind: 'dataset_split',
+    title: 'Train/Val/Test',
+    subtitle: `${trainR} / ${valR} / ${testR} split`,
+    palette: 'sky',
+    x: 440,
+    y: packY,
+    config: {
+      trainRatio: trainR,
+      valRatio: valR,
+      testRatio: testR,
+      generateDataYaml: true,
     },
   };
 
@@ -281,14 +411,43 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     subtitle: `${input.version || 'v1'} · Upload S3`,
     palette: 'charcoal',
     x: 660,
-    y: 575,
+    y: packY - 40,
     config: {
       rustfsBucket: input.rustfsBucket || 'scrapedia-datasets',
       rustfsPrefix: prefix,
     },
   };
 
-  const allEnabled =
+  const archiveNode: FlowNode = {
+    id: 'node_archive',
+    kind: 'archive_export',
+    title: 'Archive Export',
+    subtitle: input.huggingfaceDatasetRepo?.trim()
+      ? 'ZIP + HF Push'
+      : input.exportWebhookUrl?.trim()
+        ? 'ZIP + Webhook'
+        : 'Package .zip',
+    palette: 'charcoal',
+    x: 660,
+    y: packY + 115,
+    config: {
+      exportZip: true,
+      uploadArchiveToRustfs: includeRustfsUpload,
+      exportWebhookUrl: input.exportWebhookUrl || '',
+      huggingfaceDatasetRepo: input.huggingfaceDatasetRepo || '',
+      roboflowProject: '',
+      roboflowApiKey: '',
+    },
+  };
+
+  const hasAnyNewNode =
+    includeWatermarkFilter ||
+    includeActiveLearning ||
+    includeAugmentation ||
+    includeDatasetSplit ||
+    includeArchiveExport;
+
+  const coreAllEnabled =
     includePreprocess &&
     includeSam &&
     includeQualityGate &&
@@ -296,17 +455,17 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     includeYoloPack &&
     includeRustfsUpload;
 
-  if (allEnabled) {
+  if (coreAllEnabled && !hasAnyNewNode) {
     return {
       nodes: [
         searchNode,
         extractNode,
-        preprocessNode,
-        samNode,
-        loopNode,
-        gateNode,
-        packNode,
-        rustfsNode,
+        { ...preprocessNode, y: 238 },
+        { ...samNode, y: 368 },
+        { ...loopNode, x: 530, y: 368 },
+        { ...gateNode, y: 498 },
+        { ...packNode, y: 625 },
+        { ...rustfsNode, y: 575 },
       ],
       edges: DEFAULT_EDGES.map((e) => ({ ...e })),
     };
@@ -314,6 +473,11 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
 
   const nodes: FlowNode[] = [searchNode, extractNode];
   const chain: FlowNode[] = [extractNode];
+
+  if (includeWatermarkFilter) {
+    nodes.push(watermarkNode);
+    chain.push(watermarkNode);
+  }
   if (includePreprocess) {
     nodes.push(preprocessNode);
     chain.push(preprocessNode);
@@ -326,6 +490,14 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     nodes.push(gateNode);
     chain.push(gateNode);
   }
+  if (includeActiveLearning) {
+    nodes.push(activeLearningNode);
+    chain.push(activeLearningNode);
+  }
+  if (includeAugmentation) {
+    nodes.push(augmentNode);
+    chain.push(augmentNode);
+  }
   if (includeLoop) {
     nodes.push(loopNode);
   }
@@ -333,9 +505,17 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
     nodes.push(packNode);
     chain.push(packNode);
   }
+  if (includeDatasetSplit) {
+    nodes.push(splitNode);
+    chain.push(splitNode);
+  }
   if (includeRustfsUpload) {
     nodes.push(rustfsNode);
     chain.push(rustfsNode);
+  }
+  if (includeArchiveExport) {
+    nodes.push(archiveNode);
+    chain.push(archiveNode);
   }
 
   const edges: FlowEdge[] = [
@@ -362,9 +542,9 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
       sourcePort: isRightward ? 'right' : isLeftward ? 'left' : 'bottom',
       targetPort: isRightward ? 'left' : 'top',
       color:
-        tgt.kind === 'sam_detect' || tgt.kind === 'quality_gate'
+        tgt.kind === 'sam_detect' || tgt.kind === 'quality_gate' || tgt.kind === 'data_augmentation'
           ? 'sage'
-          : tgt.kind === 'yolo_pack'
+          : tgt.kind === 'yolo_pack' || tgt.kind === 'watermark_filter'
             ? 'rose'
             : 'charcoal',
       label: 'Flow route',
@@ -372,18 +552,20 @@ export function buildProjectFlowGraph(input: ProjectGeneratorInput): {
   }
 
   if (includeLoop) {
-    const loopAnchor = includeQualityGate
-      ? gateNode
-      : includeSam
-        ? samNode
-        : includePreprocess
-          ? preprocessNode
-          : extractNode;
+    const loopAnchor = includeActiveLearning
+      ? activeLearningNode
+      : includeQualityGate
+        ? gateNode
+        : includeSam
+          ? samNode
+          : includePreprocess
+            ? preprocessNode
+            : extractNode;
     edges.push({
       id: `edge_${loopAnchor.id}_loop`,
       source: loopAnchor.id,
       target: loopNode.id,
-      sourcePort: 'right',
+      sourcePort: loopAnchor.id === activeLearningNode.id ? 'top' : 'right',
       targetPort: loopAnchor.y > loopNode.y ? 'bottom' : 'left',
       color: 'charcoal',
       label: 'Yield feedback',

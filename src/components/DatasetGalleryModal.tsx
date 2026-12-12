@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Archive,
+  Check,
   CheckCircle2,
+  Eye,
   GitBranch,
   ImageOff,
   Trash2,
@@ -19,10 +22,13 @@ interface DatasetGalleryModalProps {
   metrics: RunMetrics;
   targetCount: number;
   loading?: boolean;
+  latestArchiveZip?: { runId: number; filename: string } | null;
+  onDownloadArchiveZip?: (runId: number, filename: string) => Promise<void>;
+  onReviewItem?: (item: DatasetItem, nextStatus: 'passed' | 'rejected') => Promise<void>;
   onDeleteSingleItem: (item: DatasetItem) => Promise<void>;
   onBulkDelete: (options: {
     mode: 'status' | 'version' | 'all';
-    qualityStatus?: 'passed' | 'rejected';
+    qualityStatus?: 'passed' | 'rejected' | 'review';
     datasetVersion?: string;
   }) => Promise<void>;
 }
@@ -36,12 +42,17 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
   items,
   targetCount,
   loading = false,
+  latestArchiveZip,
+  onDownloadArchiveZip,
+  onReviewItem,
   onDeleteSingleItem,
   onBulkDelete,
 }) => {
-  const [statusFilter, setStatusFilter] = useState<'all' | 'passed' | 'rejected'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'passed' | 'review' | 'rejected'>('all');
   const [versionFilter, setVersionFilter] = useState<string>('all');
   const [deletingItemId, setDeletingItemId] = useState<string | number | null>(null);
+  const [reviewingItemId, setReviewingItemId] = useState<string | number | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [pendingAction, setPendingAction] = useState<{
     label: string;
     mode: 'status' | 'version' | 'all';
@@ -72,7 +83,8 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
   }, [versionScopedItems, statusFilter]);
 
   const approvedCount = versionScopedItems.filter((i) => i.qualityStatus === 'passed').length;
-  const rejectedCount = versionScopedItems.filter((i) => i.qualityStatus !== 'passed').length;
+  const reviewCount = versionScopedItems.filter((i) => i.qualityStatus === 'review').length;
+  const rejectedCount = versionScopedItems.filter((i) => i.qualityStatus === 'rejected').length;
   const uploadedCount = versionScopedItems.filter((i) => Boolean(i.rustfsObjectKey)).length;
 
   if (!open) return null;
@@ -102,12 +114,31 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
               {projectName} · Dataset Gallery
             </h2>
             <p className="text-[12.5px] text-zinc-500 tabular-nums mt-0.5">
-              Approved {approvedCount} / {targetCount} target · Rejected {rejectedCount} · Uploaded to
-              RustFS {uploadedCount}
+              Approved {approvedCount} / {targetCount} target · Review {reviewCount} · Rejected{' '}
+              {rejectedCount} · Uploaded {uploadedCount}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {latestArchiveZip && onDownloadArchiveZip && (
+              <button
+                type="button"
+                disabled={downloadingZip}
+                onClick={async () => {
+                  setDownloadingZip(true);
+                  try {
+                    await onDownloadArchiveZip(latestArchiveZip.runId, latestArchiveZip.filename);
+                  } finally {
+                    setDownloadingZip(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#111214] hover:bg-zinc-800 text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                {downloadingZip ? 'Downloading...' : 'Download ZIP'}
+              </button>
+            )}
+
             {/* Version Filter */}
             <div className="flex items-center gap-1.5 bg-[#F4F5F5] rounded-xl px-2.5 py-1.5">
               <GitBranch className="w-3.5 h-3.5 text-zinc-500" />
@@ -128,7 +159,7 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
 
             {/* Status Filter */}
             <div className="flex items-center gap-1 p-1 bg-[#F4F5F5] rounded-xl">
-              {(['all', 'passed', 'rejected'] as const).map((tab) => (
+              {(['all', 'passed', 'review', 'rejected'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -139,7 +170,13 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                       : 'text-zinc-600 hover:text-zinc-900'
                   }`}
                 >
-                  {tab === 'all' ? 'All' : tab === 'passed' ? 'Approved' : 'Rejected'}
+                  {tab === 'all'
+                    ? 'All'
+                    : tab === 'passed'
+                      ? 'Approved'
+                      : tab === 'review'
+                        ? `Review (${reviewCount})`
+                        : 'Rejected'}
                 </button>
               ))}
             </div>
@@ -298,7 +335,7 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                       <div className="absolute inset-0 -z-10 flex items-center justify-center text-zinc-400">
                         <ImageOff className="w-6 h-6" />
                       </div>
-                      {item.qualityStatus === 'passed' &&
+                      {(item.qualityStatus === 'passed' || item.qualityStatus === 'review') &&
                         item.verifierMode &&
                         item.verifierMode !== 'none' &&
                         item.samScore > 0 &&
@@ -311,9 +348,17 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                             width: `${widthPct}%`,
                             height: `${heightPct}%`,
                           }}
-                          className="absolute border-2 border-[#16A34A] bg-[#16A34A]/10 rounded-sm pointer-events-none"
+                          className={`absolute border-2 rounded-sm pointer-events-none ${
+                            item.qualityStatus === 'review'
+                              ? 'border-amber-500 bg-amber-500/10 border-dashed'
+                              : 'border-[#16A34A] bg-[#16A34A]/10'
+                          }`}
                         >
-                          <span className="absolute -top-5 left-0 bg-[#16A34A] text-white text-[10px] font-mono px-1.5 py-0.5 rounded-xs whitespace-nowrap">
+                          <span
+                            className={`absolute -top-5 left-0 text-white text-[10px] font-mono px-1.5 py-0.5 rounded-xs whitespace-nowrap ${
+                              item.qualityStatus === 'review' ? 'bg-amber-600' : 'bg-[#16A34A]'
+                            }`}
+                          >
                             {item.labelClass} {item.samScore.toFixed(2)}
                           </span>
                         </div>
@@ -347,6 +392,11 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             Approved
                           </span>
+                        ) : item.qualityStatus === 'review' ? (
+                          <span className="inline-flex items-center gap-1 text-amber-600 font-medium shrink-0">
+                            <Eye className="w-3.5 h-3.5" />
+                            Review
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-[#DC2626] font-medium shrink-0">
                             <XCircle className="w-3.5 h-3.5" />
@@ -355,7 +405,7 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                         )}
                       </div>
 
-                      <div className="text-[11.5px] text-zinc-500 tabular-nums flex items-center gap-1.5">
+                      <div className="text-[11.5px] text-zinc-500 tabular-nums flex flex-wrap items-center gap-1.5">
                         <span>
                           {!item.verifierMode || item.verifierMode === 'none' || item.samScore <= 0
                             ? 'No detector'
@@ -371,15 +421,62 @@ export const DatasetGalleryModal: React.FC<DatasetGalleryModalProps> = ({
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono">{item.datasetVersion || 'v1'}</span>
+                        {item.splitGroup && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-zinc-700">{item.splitGroup}</span>
+                          </>
+                        )}
                       </div>
 
                       {item.rejectReason ? (
-                        <div className="text-[11px] text-[#DC2626] truncate">
+                        <div
+                          className={`text-[11px] truncate ${
+                            item.qualityStatus === 'review' ? 'text-amber-700' : 'text-[#DC2626]'
+                          }`}
+                        >
                           {item.rejectReason}
                         </div>
                       ) : (
                         <div className="text-[11px] text-zinc-500 font-mono truncate">
                           {item.rustfsObjectKey || 'Verified (not uploaded to RustFS)'}
+                        </div>
+                      )}
+
+                      {item.qualityStatus === 'review' && onReviewItem && (
+                        <div className="flex items-center gap-1.5 pt-1.5">
+                          <button
+                            type="button"
+                            disabled={reviewingItemId === item.id}
+                            onClick={async () => {
+                              setReviewingItemId(item.id);
+                              try {
+                                await onReviewItem(item, 'passed');
+                              } finally {
+                                setReviewingItemId(null);
+                              }
+                            }}
+                            className="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewingItemId === item.id}
+                            onClick={async () => {
+                              setReviewingItemId(item.id);
+                              try {
+                                await onReviewItem(item, 'rejected');
+                              } finally {
+                                setReviewingItemId(null);
+                              }
+                            }}
+                            className="flex-1 py-1.5 px-2.5 rounded-lg bg-zinc-100 hover:bg-rose-50 hover:text-rose-700 text-zinc-700 text-[11.5px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
                         </div>
                       )}
                     </div>

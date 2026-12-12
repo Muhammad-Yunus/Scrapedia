@@ -17,6 +17,10 @@
   <a href="https://colab.research.google.com/github/Muhammad-Yunus/Scrapedia/blob/main/Scrapedia_Colab_Runtime.ipynb" target="_blank"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a>
 </p>
 
+<p>
+  <img src="public/assets/aistudio/Screenshot_2026-12-12_163455_7b77cb32.png" alt="Scrapedia Visual Flow Studio & SAM 3.1 Inspector" width="100%" />
+</p>
+
 </div>
 
 ---
@@ -27,25 +31,25 @@
 
 ## Screenshots
 
-### Visual Flow Canvas & Docked Execution Console
-Design multi-stage scraping, watermark filtering, preprocessing, SAM 3.1 gating, active learning, augmentation, splitting, and storage workflows on an interactive dot-grid canvas with a live docked terminal console and **Flow Guide & Aturan Flow** overlay.
-
-![Scrapedia Visual Flow Canvas](docs/scrapedia-canvas.png)
-
-### Dataset Projects & 4-Step Setup Wizard
+### Dataset Projects & Versioning
 Organize isolated dataset projects with a **4-Step Project Wizard**, opt-in/opt-out feature toggles, version branching (`v1`, `v2`, ...), structured RustFS prefixes, and quick-start templates.
 
-![Scrapedia Dataset Projects](docs/scrapedia-projects.png)
+![Scrapedia Dataset Projects](public/assets/aistudio/Screenshot_2026-12-12_163242_8a1d02f2.png)
 
-### Node Parameter & SAM 3.1 CUDA Inspector
-Click any node to configure SearXNG engines, domain blocklists, OpenCV resize/blur thresholds, mandatory `HF_TOKEN` + `sam3.1_multiplex.pt` settings, active learning review floors, augmentation transforms, train/val/test ratios, or archive push targets.
+### Project Dataset Gallery & Bounding Box Curation
+Inspect **Approved**, **Review**, and **Rejected** dataset items with SAM 3.1 confidence scores, Laplacian sharpness metrics, interactive bounding-box overlays, and bulk curation controls.
 
-![Scrapedia SAM 3.1 Inspector](docs/scrapedia-inspector.png)
+![Scrapedia Project Dataset Gallery](public/assets/aistudio/Screenshot_2026-12-12_163505_92cae3bd.png)
 
-### One-Click Google Colab CUDA Export
-Export your configured visual flow into a ready-to-run `.py` script or `.ipynb` Google Colab notebook powered by PyTorch CUDA FP16, OpenCV, SAM 3.1, and `boto3` for RustFS.
+### RustFS Dataset Browser (Lazy-Loaded Cross-Project Explorer)
+Browse collected images, YOLO `.txt` labels, `data.yaml`, and archives grouped by project directly from RustFS S3 with lazy-loaded batches (**Load More**), multi-faceted filtering (version, type, split, analysis result), bounding-box overlays, and **Download Dataset (.zip)**.
 
-![Scrapedia Google Colab CUDA Export](docs/scrapedia-colab-export.png)
+![Scrapedia RustFS Dataset Browser](public/assets/aistudio/Screenshot_2026-12-12_163528_80983806.png)
+
+### Resource Monitoring & Live Logs
+Monitor real-time host CPU, RAM, disk footprint, GPU/SAM & Local SearXNG health, pipeline run history, and searchable live server event logs.
+
+![Scrapedia Resource Monitoring & Logs](public/assets/aistudio/Screenshot_2026-12-12_163550_eab65b0e.png)
 
 ---
 
@@ -86,11 +90,8 @@ Scrapedia supports **13 modular node types** that can be enabled via the 4-Step 
 
 ```text
 scrapedia/
-├── docs/                                # Documentation screenshots & visual assets
-│   ├── scrapedia-canvas.png
-│   ├── scrapedia-projects.png
-│   ├── scrapedia-inspector.png
-│   └── scrapedia-colab-export.png
+├── public/
+│   └── assets/aistudio/                 # Application screenshots used in README
 ├── python/
 │   └── sam_worker.py                    # Direct stdio CUDA / MPS worker (mandatory SAM 3.1 + HF_TOKEN check)
 ├── src/
@@ -98,12 +99,13 @@ scrapedia/
 │   │   └── images/                      # App UI media assets
 │   ├── components/
 │   │   ├── AuthModal.tsx                # Username & password login / registration modal & gate
-│   │   ├── ColabModal.tsx               # Google Colab CUDA .py & .ipynb generator modal
 │   │   ├── DatasetGalleryModal.tsx      # Passed / Review / Rejected gallery, curation actions & ZIP download
 │   │   ├── FlowCanvas.tsx               # Interactive dot-grid canvas, 4-sided port wiring & Flow Guide block
 │   │   ├── ProjectsView.tsx             # Project grid, versioning & 4-Step Setup Wizard with node toggles
+│   │   ├── ResourceMonitoringView.tsx   # Real-time CPU/RAM/disk, GPU/SAM & SearXNG health, run history & live logs
 │   │   ├── RightDrawer.tsx              # 13-node catalog, node/edge inspector, HF & SearXNG checks, AI Help
-│   │   ├── RustfsModal.tsx              # RustFS S3-compatible endpoint & bucket manager
+│   │   ├── RustfsBrowserView.tsx        # Cross-project RustFS S3 dataset gallery grouped by project
+│   │   ├── RustfsModal.tsx              # RustFS S3-compatible endpoint & bucket manager (opened from node/browser)
 │   │   └── TerminalConsole.tsx          # Docked real-time SSE execution terminal & stage tracker
 │   ├── data/
 │   │   └── defaultPipeline.ts           # 13-node catalog, stock blocklist, presets & dynamic flow builder
@@ -170,6 +172,8 @@ flowchart LR
 - `POST /api/pipeline/stop` — Aborts an active SSE execution for the authenticated user and terminates `python/sam_worker.py`.
 - `PATCH /api/dataset-items/:id` — Updates an Active Learning `'review'` item to `'passed'` (including optional on-demand RustFS upload) or `'rejected'`.
 - `GET /api/runs/:runId/export.zip` — Streams the packaged `.data/exports/run_<runId>.zip` archive after ownership and path-confinement checks.
+- `GET /api/monitoring/overview` — Returns live host CPU/RAM/disk telemetry, CUDA GPU & Local SearXNG health, active/recent pipeline runs, and searchable server event logs.
+- `GET /api/rustfs/browse` & `GET /api/rustfs/object` — Lists all dataset images, labels, YAML, and export archives in RustFS grouped by project and proxies authenticated S3 image previews.
 - `POST /api/sam/hf-status` & `POST /api/searxng/test` — Live diagnostics for `HF_TOKEN` gated SAM 3 / 3.1 repo access and local/remote SearXNG JSON API reachability.
 
 ---
@@ -278,6 +282,5 @@ ENV NODE_ENV=production
 CMD ["npm", "start"]
 ```
 
-### Option C: Full-Stack Runtime or CUDA Batch Execution on Google Colab
-1. **Full-Stack Colab Runtime**: Upload `Scrapedia_Colab_Runtime.ipynb` to [Google Colab](https://colab.research.google.com/) (**Runtime → Change runtime type → T4 / L4 / A100 GPU**) and run the cells sequentially to install Node.js 22 + `requirements-gpu.txt` + Local SearXNG, upload your `.env` (with `HF_TOKEN` for `facebook/sam3.1`), build `dist/`, and launch Scrapedia over Ngrok with direct local Python GPU execution (`python/sam_worker.py`).
-2. **Standalone Pipeline Export**: Click **Colab Script** inside Scrapedia to export a project-specific `.py` or `.ipynb` batch script that verifies datasets with SAM 3.1 CUDA and pushes directly to RustFS.
+### Option C: Full-Stack Runtime on Google Colab
+Upload `Scrapedia_Colab_Runtime.ipynb` to [Google Colab](https://colab.research.google.com/) (**Runtime → Change runtime type → T4 / L4 / A100 GPU**) and run the cells sequentially to install Node.js 22 + `requirements-gpu.txt` + Local SearXNG, upload your `.env` (with `HF_TOKEN` for `facebook/sam3.1`), build `dist/`, and launch the entire Scrapedia web app over Ngrok with direct local Python GPU execution (`python/sam_worker.py`), live Resource Monitoring, and cross-project RustFS browsing.

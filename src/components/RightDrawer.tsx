@@ -58,7 +58,6 @@ interface RightDrawerProps {
   activeRustfsId?: number | null;
   rustfsConnectionStatus?: { connected: boolean; label: string };
   onOpenRustfsModal?: () => void;
-  onOpenColabModal?: () => void;
 }
 
 export const RightDrawer: React.FC<RightDrawerProps> = ({
@@ -83,7 +82,6 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   activeRustfsId,
   rustfsConnectionStatus,
   onOpenRustfsModal,
-  onOpenColabModal,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -967,31 +965,20 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                   {(selectedNode.config.detectorMode || 'local_python_worker') ===
                   'local_python_worker' ? (
                     <div className="space-y-2 pt-1">
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          disabled={workerTesting}
-                          onClick={() =>
-                            testLocalPythonWorker(
-                              selectedNode.config.samModel || 'auto',
-                              selectedNode.config.hfToken
-                            )
-                          }
-                          className="flex-1 py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-                        >
-                          <Cpu className="w-3.5 h-3.5" />
-                          {workerTesting ? 'Probing GPU...' : 'Test Local Python GPU'}
-                        </button>
-                        {onOpenColabModal && (
-                          <button
-                            type="button"
-                            onClick={onOpenColabModal}
-                            className="py-1.5 px-2.5 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 cursor-pointer"
-                          >
-                            Colab Script
-                          </button>
-                        )}
-                      </div>
+                      <button
+                        type="button"
+                        disabled={workerTesting}
+                        onClick={() =>
+                          testLocalPythonWorker(
+                            selectedNode.config.samModel || 'auto',
+                            selectedNode.config.hfToken
+                          )
+                        }
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        {workerTesting ? 'Probing GPU...' : 'Test Local Python GPU'}
+                      </button>
                       {workerTestMsg && (
                         <div
                           className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
@@ -1004,7 +991,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         </div>
                       )}
                       <div className="text-[11px] bg-white border border-black/[0.06] text-zinc-600 rounded-xl p-2.5 leading-relaxed">
-                        Direct local Python mode calls <span className="font-mono">python/sam_worker.py</span> directly on CUDA/MPS inside this host (ideal when running the full Scrapedia app on Google Colab — no Worker URL needed).
+                        Direct local Python mode calls <span className="font-mono">python/sam_worker.py</span> directly on CUDA/MPS inside this host (run via <span className="font-mono">Scrapedia_Colab_Runtime.ipynb</span> on Google Colab — no Worker URL needed).
                       </div>
                     </div>
                   ) : (selectedNode.config.detectorMode || 'local_python_worker') ===
@@ -1025,25 +1012,14 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                         }}
                         className="w-full bg-white rounded-xl px-3 py-2 text-[12.5px] border border-black/[0.06]"
                       />
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          disabled={workerTesting || !selectedNode.config.colabWorkerUrl?.trim()}
-                          onClick={() => testColabWorker(selectedNode.config.colabWorkerUrl || '')}
-                          className="flex-1 py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 cursor-pointer"
-                        >
-                          {workerTesting ? 'Testing...' : 'Test Worker'}
-                        </button>
-                        {onOpenColabModal && (
-                          <button
-                            type="button"
-                            onClick={onOpenColabModal}
-                            className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#111214] text-white text-[11.5px] font-medium hover:bg-zinc-800 cursor-pointer"
-                          >
-                            Get Colab Script
-                          </button>
-                        )}
-                      </div>
+                      <button
+                        type="button"
+                        disabled={workerTesting || !selectedNode.config.colabWorkerUrl?.trim()}
+                        onClick={() => testColabWorker(selectedNode.config.colabWorkerUrl || '')}
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-white border border-black/[0.08] text-[11.5px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        {workerTesting ? 'Testing...' : 'Test Remote Worker'}
+                      </button>
                       {workerTestMsg && (
                         <div
                           className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
@@ -1057,7 +1033,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                       )}
                       {!selectedNode.config.colabWorkerUrl?.trim() && (
                         <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-2.5 leading-relaxed">
-                          Remote Colab Worker URL is required in split-host mode. Run <span className="font-mono">serve_colab_worker()</span> or switch Execution Engine to <strong>Local Python GPU Worker (Direct)</strong>.
+                          Remote Worker URL is required in split-host mode, or switch Execution Engine to <strong>Local Python GPU Worker (Direct)</strong>.
                         </div>
                       )}
                     </div>

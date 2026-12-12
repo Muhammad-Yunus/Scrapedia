@@ -1,5 +1,6 @@
 import {
   DeleteObjectsCommand,
+  GetObjectCommand,
   HeadBucketCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -230,3 +231,213 @@ export async function deleteObjectsFromRustfs(
     };
   }
 }
+
+export interface ParsedRustfsObject {
+  key: string;
+  size: number;
+  lastModified: string | null;
+  filename: string;
+  projectSlug: string;
+  version: string;
+  splitGroup: 'train' | 'val' | 'test' | null;
+  kind: 'image' | 'label' | 'yaml' | 'archive' | 'other';
+}
+
+function classifyRustfsObjectKind(filename: string, key: string): ParsedRustfsObject['kind'] {
+  const lower = filename.toLowerCase();
+  if (/\.(jpe?g|png|webp|bmp)$/i.test(lower)) return 'image';
+  if (lower.endsWith('.txt') || lower.endsWith('.json') || key.includes('/labels/')) return 'label';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
+  if (/\.(zip|tar|gz|tgz)$/i.test(lower)) return 'archive';
+  return 'other';
+}
+
+export function parseRustfsKeyMetadata(key: string): Omit<
+  ParsedRustfsObject,
+  'size' | 'lastModified'
+> {
+  const parts = key.split('/').filter(Boolean);
+  const filename = parts[parts.length - 1] || key;
+  const kind = classifyRustfsObjectKind(filename, key);
+
+  let projectSlug = 'default-bucket';
+  let version = 'v1';
+  let splitGroup: 'train' | 'val' | 'test' | null = null;
+
+  const projectsIdx = parts.findIndex((p) => p === 'projects');
+  if (projectsIdx >= 0 && parts.length > projectsIdx + 1) {
+    projectSlug = parts[projectsIdx + 1];
+    const maybeVer = parts[projectsIdx + 2];
+    if (maybeVer && /^v\d+(?:\.\d+)*$/i.test(maybeVer)) {
+      version = maybeVer;
+    } else if (
+      maybeVer &&
+      !['images', 'labels', 'train', 'val', 'test', 'exports', 'annotations', 'data.yaml'].includes(
+        maybeVer.toLowerCase()
+      )
+    ) {
+      version = maybeVer;
+    }
+  } else {
+    const datasetsIdx = parts.findIndex((p) => p === 'datasets');
+    const startIdx = datasetsIdx >= 0 ? datasetsIdx + 1 : 0;
+    const candidate = parts[startIdx];
+    if (
+      candidate &&
+      !['images', 'labels', 'train', 'val', 'test', 'exports', 'annotations', 'data.yaml'].includes(
+        candidate.toLowerCase()
+      )
+    ) {
+      projectSlug = candidate;
+      const maybeVer = parts[startIdx + 1];
+      if (maybeVer && /^v\d+(?:\.\d+)*$/i.test(maybeVer)) {
+        version = maybeVer;
+      }
+    }
+  }
+
+  for (const seg of parts) {
+    const low = seg.toLowerCase();
+    if (low === 'train' || low === 'val' || low === 'test') {
+      splitGroup = low;
+      break;
+    }
+  }
+
+  return {
+    key,
+    filename,
+    projectSlug,
+    version,
+    splitGroup,
+    kind,
+  };
+}
+
+export async function listRustfsDatasetObjects(
+  conn: RustfsConnection,
+  options?: { prefix?: string; maxObjects?: number }
+): Promise<{
+  ok: boolean;
+  objects: ParsedRustfsObject[];
+  truncated: boolean;
+  error?: string;
+}> {
+  if (conn.decryptError) {
+    return { ok: false, objects: [], truncated: false, error: conn.decryptError };
+  }
+  const bucket = conn.bucket?.trim();
+  if (!bucket || !conn.endpoint?.trim() || !conn.accessKey?.trim() || !conn.secretKey) {
+    return { ok: false, objects: [], truncated: false, error: 'RustFS credentials incomplete.' };
+  }
+
+  const maxObjects = Math.min(3000, Math.max(50, options?.maxObjects ?? 1500));
+  const prefix = options?.prefix?.replace(/^\/+/, '') || undefined;
+
+  try {
+    const client = createRustfsClient(conn);
+    const objects: ParsedRustfsObject[] = [];
+    let continuationToken: string | undefined;
+    let truncated = false;
+
+    do {
+      const resp = await client.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
+          MaxKeys: Math.min(500, maxObjects - objects.length),
+        }),
+        { abortSignal: AbortSignal.timeout(15000) }
+      );
+
+      for (const item of resp.Contents || []) {
+        if (!item.Key || item.Key.endsWith('/')) continue;
+        const meta = parseRustfsKeyMetadata(item.Key);
+        objects.push({
+          ...meta,
+          size: Number(item.Size ?? 0),
+          lastModified: item.LastModified ? item.LastModified.toISOString() : null,
+        });
+        if (objects.length >= maxObjects) {
+          truncated = Boolean(resp.IsTruncated);
+          break;
+        }
+      }
+
+      if (objects.length >= maxObjects) break;
+      continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    return { ok: true, objects, truncated };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      objects: [],
+      truncated: false,
+      error: formatS3Error(err, { endpoint: conn.endpoint, bucket }),
+    };
+  }
+}
+
+export function sanitizeRustfsObjectKey(rawKey: string): string | null {
+  const key = rawKey.trim().replace(/^\/+/, '');
+  if (!key || key.length > 512) return null;
+  if (key.includes('\0') || key.includes('..') || key.includes('\\')) return null;
+  return key;
+}
+
+function guessContentTypeFromKey(key: string): string {
+  const low = key.toLowerCase();
+  if (low.endsWith('.jpg') || low.endsWith('.jpeg')) return 'image/jpeg';
+  if (low.endsWith('.png')) return 'image/png';
+  if (low.endsWith('.webp')) return 'image/webp';
+  if (low.endsWith('.txt')) return 'text/plain; charset=utf-8';
+  if (low.endsWith('.yaml') || low.endsWith('.yml')) return 'text/yaml; charset=utf-8';
+  if (low.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (low.endsWith('.zip')) return 'application/zip';
+  return 'application/octet-stream';
+}
+
+export async function getRustfsObjectBytes(
+  conn: RustfsConnection,
+  rawKey: string
+): Promise<{ ok: true; buffer: Buffer; contentType: string } | { ok: false; error: string; status: number }> {
+  if (conn.decryptError) {
+    return { ok: false, error: conn.decryptError, status: 400 };
+  }
+  const key = sanitizeRustfsObjectKey(rawKey);
+  if (!key) {
+    return { ok: false, error: 'Invalid RustFS object key.', status: 400 };
+  }
+  try {
+    const client = createRustfsClient(conn);
+    const resp = await client.send(
+      new GetObjectCommand({
+        Bucket: conn.bucket.trim(),
+        Key: key,
+      }),
+      { abortSignal: AbortSignal.timeout(20000) }
+    );
+    if (!resp.Body) {
+      return { ok: false, error: 'Empty object body.', status: 404 };
+    }
+    const bytes = await resp.Body.transformToByteArray();
+    return {
+      ok: true,
+      buffer: Buffer.from(bytes),
+      contentType: resp.ContentType || guessContentTypeFromKey(key),
+    };
+  } catch (err: unknown) {
+    const status =
+      err && typeof err === 'object' && '$metadata' in err
+        ? Number((err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode || 502)
+        : 502;
+    return {
+      ok: false,
+      error: formatS3Error(err, { endpoint: conn.endpoint, bucket: conn.bucket }),
+      status: status >= 400 && status < 600 ? status : 502,
+    };
+  }
+}
+

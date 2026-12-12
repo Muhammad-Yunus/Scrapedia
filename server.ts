@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -21,7 +22,10 @@ import {
 } from './src/server/colabTemplate.ts';
 import {
   deleteObjectsFromRustfs,
+  getRustfsObjectBytes,
+  listRustfsDatasetObjects,
   normalizeRustfsEndpoint,
+  type ParsedRustfsObject,
   type RustfsConnection,
   testRustfsConnection,
   uploadDatasetArtifactToRustfs,
@@ -81,9 +85,49 @@ function sanitizeStrategyForStorage(strategyRaw: unknown) {
 
 const PORT = 3000;
 
+interface ServerLogEntry {
+  id: number;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  source: string;
+  message: string;
+}
+
+const serverEventLogs: ServerLogEntry[] = [];
+let nextServerLogId = 1;
+
+function redactSensitiveText(input: string): string {
+  return input
+    .replace(/hf_[a-zA-Z0-9]{12,}/g, 'hf_***')
+    .replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, 'Bearer ***')
+    .replace(/(secretKey|password|apiKey|token)\s*[:=]\s*\S+/gi, '$1=***');
+}
+
+function recordServerLog(
+  source: string,
+  level: 'info' | 'warn' | 'error',
+  message: string
+): void {
+  serverEventLogs.push({
+    id: nextServerLogId++,
+    timestamp: new Date().toISOString(),
+    level,
+    source,
+    message: redactSensitiveText(message).slice(0, 600),
+  });
+  if (serverEventLogs.length > 300) {
+    serverEventLogs.shift();
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+  recordServerLog(
+    'server',
+    'info',
+    `Scrapedia backend initialized (${isPostgresConfigured() ? 'PostgreSQL' : 'Local Workspace Store'})`
+  );
 
   // ==========================================
   // 1. Authentication (Username & Password)
@@ -894,6 +938,11 @@ async function startServer() {
     };
 
     try {
+      recordServerLog(
+        `run:${runId}`,
+        'info',
+        `Started pipeline #${options.pipelineId} (${params.targetClass}, version ${options.datasetVersion}, mode=${detectorMode})`
+      );
       pushLog(
         `Starting Scrapedia pipeline for "${params.targetClass}" (run target: ${runTargetCap} / dataset goal: ${params.targetCount} · max loops: ${maxLoopIterations} · stream batch: ${extractConcurrency})`
       );
@@ -1698,6 +1747,11 @@ async function startServer() {
         completedAt: new Date().toISOString(),
       });
 
+      recordServerLog(
+        `run:${runId}`,
+        'info',
+        `Completed pipeline #${options.pipelineId}: ${passedSamCount} verified, ${uploadedCount} uploaded, ${rejectedCount} rejected`
+      );
       pushLog(
         `Pipeline finished: ${passedSamCount} verified images, ${uploadedCount} uploaded to RustFS, ${reviewCount} queued for review, ${rejectedCount} rejected across ${iterations} loop(s).`
       );
@@ -1717,6 +1771,11 @@ async function startServer() {
         if (detectorMode === 'local_python_worker') {
           sharedLocalPythonWorker.terminate();
         }
+        recordServerLog(
+          `run:${runId}`,
+          'warn',
+          `Pipeline #${options.pipelineId} terminated by user (${passedSamCount} verified, ${uploadedCount} uploaded)`
+        );
         pushLog(
           `[TERMINATED] Pipeline execution stopped cleanly by user (${passedSamCount} verified, ${uploadedCount} uploaded).`
         );
@@ -1747,6 +1806,7 @@ async function startServer() {
       }
 
       const msg = err instanceof Error ? err.message : 'Execution interrupted';
+      recordServerLog(`run:${runId}`, 'error', `Pipeline #${options.pipelineId} failed: ${msg}`);
       pushLog(`Error: ${msg}`);
       await repo.updateScrapeRun(options.userId, runId, {
         status: 'failed',
@@ -2521,6 +2581,781 @@ Only set keys inside configPatch that belong to the target nodeKind. Use "action
   });
 
   // ==========================================
+  // 5b. Resource Monitoring, Logs & Cross-Project RustFS Dataset Browser
+  // ==========================================
+  app.get('/api/monitoring/overview', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const [localPython, localSearxng, userPipelines, userRuns] = await Promise.all([
+        checkLocalPythonEnvironment('auto'),
+        getLocalSearxngStatus(),
+        repo.listPipelines(req.user!.id),
+        repo.listScrapeRuns(req.user!.id),
+      ]);
+
+      const cpus = os.cpus();
+      const totalMem = os.totalmem();
+      const freeMem = os.freemem();
+      const memUsage = process.memoryUsage();
+      const loadAvg = os.loadavg();
+
+      let diskTotalBytes: number | null = null;
+      let diskFreeBytes: number | null = null;
+      try {
+        const stats = fs.statfsSync(process.cwd());
+        diskTotalBytes = Number(stats.blocks) * Number(stats.bsize);
+        diskFreeBytes = Number(stats.bavail) * Number(stats.bsize);
+      } catch {
+        diskTotalBytes = null;
+        diskFreeBytes = null;
+      }
+
+      const pipelineById = new Map(userPipelines.map((p) => [p.id, p]));
+      const activeRuns: Array<{ runId: number; detectorMode: string }> = [];
+      for (const [runId, entry] of activePipelineRuns.entries()) {
+        if (entry.userId === req.user!.id) {
+          activeRuns.push({ runId, detectorMode: entry.detectorMode });
+        }
+      }
+
+      const recentRuns = userRuns.map((r) => {
+        const proj = pipelineById.get(r.pipelineId);
+        return {
+          id: r.id,
+          pipelineId: r.pipelineId,
+          projectName: proj?.name || `Project #${r.pipelineId}`,
+          targetClass: proj?.targetClass || 'object',
+          datasetVersion: r.datasetVersion || 'v1',
+          status: r.status,
+          searchQuery: r.searchQuery,
+          targetCount: r.targetCount,
+          searchedCount: r.searchedCount,
+          downloadedCount: r.downloadedCount,
+          preprocessedCount: r.preprocessedCount,
+          passedSamCount: r.passedSamCount,
+          uploadedCount: r.uploadedCount,
+          rejectedCount: r.rejectedCount,
+          iterations: r.iterations,
+          cudaDevice: r.cudaDevice,
+          logs: Array.isArray(r.logsJson)
+            ? (r.logsJson as unknown[]).map((line) => String(line))
+            : [],
+          startedAt: r.startedAt,
+          completedAt: r.completedAt,
+        };
+      });
+
+      res.json({
+        capturedAt: new Date().toISOString(),
+        host: {
+          hostname: os.hostname(),
+          platform: `${os.platform()} ${os.release()}`,
+          arch: os.arch(),
+          nodeVersion: process.version,
+          uptimeSec: Math.round(process.uptime()),
+          cpuCount: cpus.length || 1,
+          cpuModel: cpus[0]?.model?.trim() || 'CPU',
+          loadAvg1m: Number((loadAvg[0] || 0).toFixed(2)),
+          loadAvg5m: Number((loadAvg[1] || 0).toFixed(2)),
+          loadAvg15m: Number((loadAvg[2] || 0).toFixed(2)),
+          memTotalBytes: totalMem,
+          memFreeBytes: freeMem,
+          memUsedBytes: Math.max(0, totalMem - freeMem),
+          processRssBytes: memUsage.rss,
+          heapUsedBytes: memUsage.heapUsed,
+          heapTotalBytes: memUsage.heapTotal,
+          diskTotalBytes,
+          diskFreeBytes,
+        },
+        gpu: {
+          ok: localPython.ok,
+          message: localPython.message,
+          device: localPython.device ?? null,
+          gpuName: localPython.gpuName ?? null,
+          vramGb: localPython.vramGb ?? null,
+          resolvedModel: localPython.resolvedModel ?? null,
+          torchInstalled: Boolean(localPython.torchInstalled),
+          ultralyticsInstalled: Boolean(localPython.ultralyticsInstalled),
+          sam3PackageInstalled: Boolean(localPython.sam3PackageInstalled),
+          weightsCached: Boolean(localPython.weightsCached),
+          hfTokenEnvConfigured: Boolean((process.env.HF_TOKEN || '').trim()),
+          geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+        },
+        searxng: {
+          installed: localSearxng.installed,
+          running: localSearxng.running,
+          url: localSearxng.url,
+          externalConfigured: Boolean((process.env.SEARXNG_URL || '').trim()),
+        },
+        activeRuns,
+        recentRuns,
+        serverLogs: [...serverEventLogs].reverse(),
+      });
+    } catch (err) {
+      console.error('Monitoring overview error:', err);
+      res.status(500).json({ error: 'Failed to collect monitoring overview.' });
+    }
+  });
+
+  const rustfsBrowseIndexCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      listRes: { ok: boolean; objects: ParsedRustfsObject[]; truncated: boolean; error?: string };
+    }
+  >();
+
+  interface RustfsBrowseQueryOptions {
+    configId?: number | null;
+    projectKey?: string;
+    q?: string;
+    version?: string;
+    type?: string;
+    split?: string;
+    analysis?: string;
+    sort?: string;
+    offset?: number;
+    limit?: number;
+    refresh?: boolean;
+  }
+
+  async function queryRustfsDatasetGroups(
+    userId: number,
+    opts: RustfsBrowseQueryOptions
+  ) {
+    const requestedConfigId = opts.configId ?? null;
+    const [userPipelines, allConfigs, allDatasetItems] = await Promise.all([
+      repo.listPipelines(userId),
+      repo.listRustfsConfigs(userId),
+      repo.listDatasetItems(userId, { limit: 3000 }),
+    ]);
+
+    const selectedStored = requestedConfigId
+      ? allConfigs.find((c) => c.id === requestedConfigId) || allConfigs[0] || null
+      : allConfigs[0] || null;
+
+    const rustfsConn = await resolveRustfsConnection(
+      userId,
+      selectedStored?.id ?? null,
+      {
+        searchQuery: '',
+        targetClass: '',
+        targetCount: 1,
+        batchSize: 1,
+        maxIterations: 1,
+        resizeWidth: 640,
+        resizeHeight: 640,
+        cropMode: 'letterbox',
+        blurThreshold: 110,
+        samModel: 'auto',
+        samConfidenceThreshold: 0.8,
+        minAreaRatio: 0.08,
+        maxAreaRatio: 0.88,
+        strategyMode: 'multi_angle_industrial',
+      }
+    );
+
+    const slugifyName = (val: string) =>
+      val
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'project';
+
+    const pipelineBySlug = new Map<string, (typeof userPipelines)[number]>();
+    const pipelineById = new Map<number, (typeof userPipelines)[number]>();
+    for (const p of userPipelines) {
+      pipelineById.set(p.id, p);
+      pipelineBySlug.set(slugifyName(p.name), p);
+      pipelineBySlug.set(slugifyName(p.targetClass), p);
+    }
+
+    const dbItemByKey = new Map<string, (typeof allDatasetItems)[number]>();
+    const dbItemByFilename = new Map<string, (typeof allDatasetItems)[number]>();
+    for (const item of allDatasetItems) {
+      if (item.rustfsObjectKey) {
+        dbItemByKey.set(item.rustfsObjectKey, item);
+      }
+      dbItemByFilename.set(`${item.pipelineId}::${item.filename}`, item);
+    }
+
+    let listRes: {
+      ok: boolean;
+      objects: ParsedRustfsObject[];
+      truncated: boolean;
+      error?: string;
+    };
+
+    if (!rustfsConn) {
+      listRes = {
+        ok: false,
+        objects: [],
+        truncated: false,
+        error:
+          'No RustFS storage configuration saved yet. Click "Storage Settings" to add an endpoint or set RUSTFS_ENDPOINT.',
+      };
+    } else {
+      const cacheKey = `${userId}::${rustfsConn.endpoint}::${rustfsConn.bucket}`;
+      const cached = !opts.refresh ? rustfsBrowseIndexCache.get(cacheKey) : undefined;
+      if (cached && cached.expiresAt > Date.now()) {
+        listRes = cached.listRes;
+      } else {
+        listRes = await listRustfsDatasetObjects(rustfsConn, { maxObjects: 5000 });
+        if (listRes.ok) {
+          rustfsBrowseIndexCache.set(cacheKey, {
+            expiresAt: Date.now() + 25000,
+            listRes,
+          });
+        }
+      }
+    }
+
+    const labelKeySet = new Set<string>();
+    for (const obj of listRes.objects) {
+      if (obj.kind === 'label') {
+        labelKeySet.add(obj.key);
+      }
+    }
+
+    type EnrichedItem = {
+      key: string;
+      filename: string;
+      kind: 'image' | 'label' | 'yaml' | 'archive' | 'other';
+      version: string;
+      splitGroup: 'train' | 'val' | 'test' | null;
+      size: number;
+      lastModified: string | null;
+      hasLabel: boolean;
+      labelKey: string | null;
+      source: 'rustfs' | 'db_fallback';
+      datasetItem: {
+        id: number | string;
+        pipelineId: number;
+        runId: number;
+        samScore: number;
+        blurScore: number;
+        samMaskAreaRatio: number;
+        bboxJson: [number, number, number, number];
+        labelClass: string;
+        qualityStatus: 'passed' | 'rejected' | 'review';
+        sourceDomain: string;
+        sourceUrl: string;
+        previewUrl: string;
+      } | null;
+    };
+
+    const groupMap = new Map<
+      string,
+      {
+        projectKey: string;
+        projectName: string;
+        pipelineId: number | null;
+        targetClass: string;
+        versionsSet: Set<string>;
+        imageCount: number;
+        labelCount: number;
+        archiveCount: number;
+        totalBytes: number;
+        rustfsPrefix: string;
+        allItems: EnrichedItem[];
+        archives: Array<{
+          key: string;
+          filename: string;
+          size: number;
+          lastModified: string | null;
+          kind: 'yaml' | 'archive' | 'other';
+        }>;
+      }
+    >();
+
+    const getOrCreateGroup = (
+      projectSlug: string,
+      matchedPipeline?: (typeof userPipelines)[number]
+    ) => {
+      const groupKey = matchedPipeline ? `pipeline:${matchedPipeline.id}` : `slug:${projectSlug}`;
+      let group = groupMap.get(groupKey);
+      if (!group) {
+        const prettyName = matchedPipeline
+          ? matchedPipeline.name
+          : projectSlug
+              .split(/[_-]+/)
+              .filter(Boolean)
+              .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+              .join(' ') || 'Bucket Root';
+        group = {
+          projectKey: groupKey,
+          projectName: prettyName,
+          pipelineId: matchedPipeline?.id ?? null,
+          targetClass: matchedPipeline?.targetClass || projectSlug.replace(/[_-]+/g, ' '),
+          versionsSet: new Set<string>(),
+          imageCount: 0,
+          labelCount: 0,
+          archiveCount: 0,
+          totalBytes: 0,
+          rustfsPrefix: matchedPipeline
+            ? `datasets/projects/${slugifyName(matchedPipeline.name)}`
+            : `datasets/${projectSlug}`,
+          allItems: [],
+          archives: [],
+        };
+        groupMap.set(groupKey, group);
+      }
+      return group;
+    };
+
+    for (const obj of listRes.objects) {
+      const matchedItemByKey = dbItemByKey.get(obj.key);
+      const matchedPipeline = matchedItemByKey
+        ? pipelineById.get(matchedItemByKey.pipelineId)
+        : pipelineBySlug.get(obj.projectSlug);
+
+      const group = getOrCreateGroup(obj.projectSlug, matchedPipeline);
+      group.versionsSet.add(obj.version || 'v1');
+      group.totalBytes += obj.size;
+
+      const candidateLabelKey =
+        obj.kind === 'image'
+          ? obj.key
+              .replace('/images/', '/labels/')
+              .replace(/\.(jpe?g|png|webp|bmp)$/i, '.txt')
+          : obj.kind === 'label'
+            ? obj.key
+            : null;
+      const hasLabel =
+        obj.kind === 'image' && candidateLabelKey ? labelKeySet.has(candidateLabelKey) : false;
+
+      const baseImgName = obj.filename.replace(/\.txt$/i, '');
+      const dbItem =
+        matchedItemByKey ||
+        (matchedPipeline
+          ? dbItemByFilename.get(`${matchedPipeline.id}::${obj.filename}`) ||
+            dbItemByFilename.get(`${matchedPipeline.id}::${baseImgName}.jpg`) ||
+            dbItemByFilename.get(`${matchedPipeline.id}::${baseImgName}.png`)
+          : undefined);
+
+      const rawBbox =
+        dbItem && Array.isArray(dbItem.bboxJson) && dbItem.bboxJson.length === 4
+          ? ([
+              Number(dbItem.bboxJson[0]) || 0,
+              Number(dbItem.bboxJson[1]) || 0,
+              Number(dbItem.bboxJson[2]) || 0,
+              Number(dbItem.bboxJson[3]) || 0,
+            ] as [number, number, number, number])
+          : ([0, 0, 0, 0] as [number, number, number, number]);
+
+      if (obj.kind === 'image') {
+        group.imageCount += 1;
+      } else if (obj.kind === 'label') {
+        group.labelCount += 1;
+      } else {
+        group.archiveCount += 1;
+        group.archives.push({
+          key: obj.key,
+          filename: obj.filename,
+          size: obj.size,
+          lastModified: obj.lastModified,
+          kind: obj.kind,
+        });
+      }
+
+      group.allItems.push({
+        key: obj.key,
+        filename: obj.filename,
+        kind: obj.kind,
+        version: obj.version || dbItem?.datasetVersion || 'v1',
+        splitGroup:
+          obj.splitGroup ||
+          (dbItem?.splitGroup === 'train' ||
+          dbItem?.splitGroup === 'val' ||
+          dbItem?.splitGroup === 'test'
+            ? dbItem.splitGroup
+            : null),
+        size: obj.size,
+        lastModified: obj.lastModified,
+        hasLabel,
+        labelKey: hasLabel ? candidateLabelKey : obj.kind === 'label' ? obj.key : null,
+        source: 'rustfs',
+        datasetItem: dbItem
+          ? {
+              id: dbItem.id,
+              pipelineId: dbItem.pipelineId,
+              runId: dbItem.runId,
+              samScore: dbItem.samScore,
+              blurScore: dbItem.blurScore,
+              samMaskAreaRatio: dbItem.samMaskAreaRatio,
+              bboxJson: rawBbox,
+              labelClass: dbItem.labelClass,
+              qualityStatus:
+                dbItem.qualityStatus === 'passed' ||
+                dbItem.qualityStatus === 'review' ||
+                dbItem.qualityStatus === 'rejected'
+                  ? dbItem.qualityStatus
+                  : 'passed',
+              sourceDomain: dbItem.sourceDomain,
+              sourceUrl: dbItem.sourceUrl,
+              previewUrl: dbItem.previewUrl,
+            }
+          : null,
+      });
+    }
+
+    const allGroupsList = Array.from(groupMap.values()).sort(
+      (a, b) => b.imageCount - a.imageCount || a.projectName.localeCompare(b.projectName)
+    );
+
+    const availableProjects = allGroupsList.map((g) => ({
+      projectKey: g.projectKey,
+      projectName: g.projectName,
+      imageCount: g.imageCount,
+      totalObjects: g.allItems.length,
+    }));
+
+    const availableVersionsSet = new Set<string>();
+    for (const g of allGroupsList) {
+      for (const v of g.versionsSet) availableVersionsSet.add(v);
+    }
+
+    const filterProjectKey = (opts.projectKey || 'all').trim();
+    const filterVersion = (opts.version || 'all').trim();
+    const filterType = (opts.type || 'image').trim();
+    const filterSplit = (opts.split || 'all').trim();
+    const filterAnalysis = (opts.analysis || 'all').trim();
+    const filterQ = (opts.q || '').trim().toLowerCase();
+    const sortBy = (opts.sort || 'newest').trim();
+    const offset = Math.max(0, Number.isFinite(opts.offset) ? Number(opts.offset) : 0);
+    const limit = Math.min(120, Math.max(6, Number.isFinite(opts.limit) ? Number(opts.limit) : 18));
+
+    const groups = allGroupsList
+      .filter((g) => filterProjectKey === 'all' || g.projectKey === filterProjectKey)
+      .map((g) => {
+        const groupMatchesSearch =
+          !filterQ ||
+          g.projectName.toLowerCase().includes(filterQ) ||
+          g.targetClass.toLowerCase().includes(filterQ) ||
+          g.rustfsPrefix.toLowerCase().includes(filterQ);
+
+        const matched = g.allItems.filter((item) => {
+          if (filterType !== 'all' && item.kind !== filterType) return false;
+          if (filterVersion !== 'all' && item.version !== filterVersion) return false;
+          if (filterSplit === 'unsplit') {
+            if (item.splitGroup !== null) return false;
+          } else if (filterSplit !== 'all' && item.splitGroup !== filterSplit) {
+            return false;
+          }
+
+          if (filterAnalysis !== 'all') {
+            const ds = item.datasetItem;
+            if (filterAnalysis === 'passed' && ds?.qualityStatus !== 'passed') return false;
+            if (filterAnalysis === 'review' && ds?.qualityStatus !== 'review') return false;
+            if (filterAnalysis === 'rejected' && ds?.qualityStatus !== 'rejected') return false;
+            if (filterAnalysis === 'high_sam' && (!ds || ds.samScore < 0.85)) return false;
+            if (
+              filterAnalysis === 'mid_sam' &&
+              (!ds || ds.samScore < 0.5 || ds.samScore >= 0.85)
+            ) {
+              return false;
+            }
+            if (filterAnalysis === 'sharp' && (!ds || ds.blurScore < 110)) return false;
+            if (filterAnalysis === 'labeled' && !item.hasLabel) return false;
+            if (filterAnalysis === 'unlabeled' && (item.kind !== 'image' || item.hasLabel)) {
+              return false;
+            }
+          }
+
+          if (filterQ && !groupMatchesSearch) {
+            const haystack = [
+              item.filename,
+              item.key,
+              item.datasetItem?.labelClass || '',
+              item.datasetItem?.sourceDomain || '',
+            ]
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(filterQ)) return false;
+          }
+
+          return true;
+        });
+
+        matched.sort((a, b) => {
+          if (sortBy === 'oldest') {
+            return (a.lastModified || '').localeCompare(b.lastModified || '');
+          }
+          if (sortBy === 'sam_desc') {
+            return (b.datasetItem?.samScore ?? -1) - (a.datasetItem?.samScore ?? -1);
+          }
+          if (sortBy === 'blur_desc') {
+            return (b.datasetItem?.blurScore ?? -1) - (a.datasetItem?.blurScore ?? -1);
+          }
+          if (sortBy === 'size_desc') {
+            return b.size - a.size;
+          }
+          if (sortBy === 'name_asc') {
+            return a.filename.localeCompare(b.filename);
+          }
+          return (b.lastModified || '').localeCompare(a.lastModified || '');
+        });
+
+        const pagedItems = matched.slice(offset, offset + limit);
+        const nextOffset = offset + pagedItems.length;
+
+        return {
+          projectKey: g.projectKey,
+          projectName: g.projectName,
+          pipelineId: g.pipelineId,
+          targetClass: g.targetClass,
+          versions: Array.from(g.versionsSet).sort(),
+          imageCount: g.imageCount,
+          labelCount: g.labelCount,
+          archiveCount: g.archiveCount,
+          totalBytes: g.totalBytes,
+          matchedCount: matched.length,
+          hasMore: nextOffset < matched.length,
+          nextOffset,
+          rustfsPrefix: g.rustfsPrefix,
+          images: pagedItems,
+          allMatchedForExport: matched,
+          archives: g.archives,
+        };
+      })
+      .filter((g) => g.matchedCount > 0);
+
+    return {
+      rustfsConn,
+      rustfsConnected: listRes.ok,
+      error: listRes.ok ? undefined : listRes.error,
+      configId: selectedStored?.id ?? null,
+      configName: selectedStored?.name ?? (rustfsConn ? 'Environment RustFS' : null),
+      endpoint: rustfsConn?.endpoint ?? null,
+      bucket: rustfsConn?.bucket ?? null,
+      totalProjects: allGroupsList.length,
+      totalImages: allGroupsList.reduce((acc, g) => acc + g.imageCount, 0),
+      totalLabels: allGroupsList.reduce((acc, g) => acc + g.labelCount, 0),
+      totalArchives: allGroupsList.reduce((acc, g) => acc + g.archiveCount, 0),
+      totalBytes: allGroupsList.reduce((acc, g) => acc + g.totalBytes, 0),
+      totalMatchedItems: groups.reduce((acc, g) => acc + g.matchedCount, 0),
+      truncated: listRes.truncated,
+      availableProjects,
+      availableVersions: Array.from(availableVersionsSet).sort(),
+      groups,
+    };
+  }
+
+  app.get('/api/rustfs/browse', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await queryRustfsDatasetGroups(req.user!.id, {
+        configId: req.query.configId ? Number(req.query.configId) : null,
+        projectKey: typeof req.query.projectKey === 'string' ? req.query.projectKey : 'all',
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        version: typeof req.query.version === 'string' ? req.query.version : 'all',
+        type: typeof req.query.type === 'string' ? req.query.type : 'image',
+        split: typeof req.query.split === 'string' ? req.query.split : 'all',
+        analysis: typeof req.query.analysis === 'string' ? req.query.analysis : 'all',
+        sort: typeof req.query.sort === 'string' ? req.query.sort : 'newest',
+        offset: req.query.offset ? Number(req.query.offset) : 0,
+        limit: req.query.limit ? Number(req.query.limit) : 18,
+        refresh: req.query.refresh === '1' || req.query.refresh === 'true',
+      });
+
+      res.json({
+        rustfsConnected: result.rustfsConnected,
+        error: result.error,
+        configId: result.configId,
+        configName: result.configName,
+        endpoint: result.endpoint,
+        bucket: result.bucket,
+        totalProjects: result.totalProjects,
+        totalImages: result.totalImages,
+        totalLabels: result.totalLabels,
+        totalArchives: result.totalArchives,
+        totalBytes: result.totalBytes,
+        totalMatchedItems: result.totalMatchedItems,
+        truncated: result.truncated,
+        availableProjects: result.availableProjects,
+        availableVersions: result.availableVersions,
+        groups: result.groups.map(({ allMatchedForExport: _omit, ...g }) => g),
+      });
+    } catch (err) {
+      console.error('RustFS browse error:', err);
+      res.status(500).json({ error: 'Failed to browse RustFS datasets.' });
+    }
+  });
+
+  app.post('/api/rustfs/export-zip', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await queryRustfsDatasetGroups(req.user!.id, {
+        configId: req.body?.configId ? Number(req.body.configId) : null,
+        projectKey: typeof req.body?.projectKey === 'string' ? req.body.projectKey : 'all',
+        q: typeof req.body?.q === 'string' ? req.body.q : '',
+        version: typeof req.body?.version === 'string' ? req.body.version : 'all',
+        type: typeof req.body?.type === 'string' ? req.body.type : 'all',
+        split: typeof req.body?.split === 'string' ? req.body.split : 'all',
+        analysis: typeof req.body?.analysis === 'string' ? req.body.analysis : 'all',
+        sort: typeof req.body?.sort === 'string' ? req.body.sort : 'newest',
+        offset: 0,
+        limit: 120,
+      });
+
+      if (!result.rustfsConnected || !result.rustfsConn) {
+        res.status(400).json({
+          error: result.error || 'RustFS S3 storage is not configured or reachable.',
+        });
+        return;
+      }
+
+      const maxObjects = Math.min(500, Math.max(10, Number(req.body?.maxFiles || 350)));
+      const keysToPack = new Set<string>();
+      const manifestItems: Array<{
+        project: string;
+        key: string;
+        kind: string;
+        version: string;
+        splitGroup: string | null;
+        samScore: number | null;
+        blurScore: number | null;
+      }> = [];
+
+      for (const group of result.groups) {
+        for (const arc of group.archives) {
+          if (arc.kind === 'yaml' && keysToPack.size < maxObjects) {
+            keysToPack.add(arc.key);
+          }
+        }
+        for (const item of group.allMatchedForExport) {
+          if (keysToPack.size >= maxObjects) break;
+          keysToPack.add(item.key);
+          if (item.labelKey && keysToPack.size < maxObjects) {
+            keysToPack.add(item.labelKey);
+          }
+          manifestItems.push({
+            project: group.projectName,
+            key: item.key,
+            kind: item.kind,
+            version: item.version,
+            splitGroup: item.splitGroup,
+            samScore: item.datasetItem ? item.datasetItem.samScore : null,
+            blurScore: item.datasetItem ? item.datasetItem.blurScore : null,
+          });
+        }
+      }
+
+      if (keysToPack.size === 0) {
+        res.status(404).json({ error: 'No matching objects found in RustFS for ZIP export.' });
+        return;
+      }
+
+      const zip = new JSZip();
+      let totalBytesPacked = 0;
+      const maxTotalBytes = 160 * 1024 * 1024;
+      const keyList = Array.from(keysToPack);
+
+      for (let i = 0; i < keyList.length; i += 8) {
+        const chunk = keyList.slice(i, i + 8);
+        const fetched = await Promise.all(
+          chunk.map(async (k) => ({ key: k, res: await getRustfsObjectBytes(result.rustfsConn!, k) }))
+        );
+        for (const entry of fetched) {
+          if (!entry.res.ok) continue;
+          if (totalBytesPacked + entry.res.buffer.byteLength > maxTotalBytes) break;
+          totalBytesPacked += entry.res.buffer.byteLength;
+          const relPath = entry.key.replace(/^datasets\/projects\//i, '').replace(/^\/+/, '');
+          zip.file(relPath || entry.key, entry.res.buffer);
+        }
+        if (totalBytesPacked >= maxTotalBytes) break;
+      }
+
+      zip.file(
+        'export_manifest.json',
+        JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            bucket: result.bucket,
+            projectKey: req.body?.projectKey || 'all',
+            filters: {
+              version: req.body?.version || 'all',
+              type: req.body?.type || 'all',
+              split: req.body?.split || 'all',
+              analysis: req.body?.analysis || 'all',
+              q: req.body?.q || '',
+            },
+            packedObjects: manifestItems.length,
+            items: manifestItems,
+          },
+          null,
+          2
+        )
+      );
+
+      const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      const slug =
+        result.groups.length === 1
+          ? result.groups[0].projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_')
+          : 'rustfs_datasets';
+
+      recordServerLog(
+        'rustfs-export',
+        'info',
+        `Exported ${manifestItems.length} item(s) as ZIP (${Math.max(1, Math.round(zipBuffer.byteLength / 1024))} KB)`
+      );
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="scrapedia_${slug}_${new Date().toISOString().slice(0, 10)}.zip"`
+      );
+      res.send(zipBuffer);
+    } catch (err) {
+      console.error('RustFS export ZIP error:', err);
+      res.status(500).json({ error: 'Failed to package RustFS dataset ZIP.' });
+    }
+  });
+
+  app.get('/api/rustfs/object', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const key = typeof req.query.key === 'string' ? req.query.key : '';
+      const requestedConfigId = req.query.configId ? Number(req.query.configId) : null;
+      if (!key.trim()) {
+        res.status(400).json({ error: 'Object key is required.' });
+        return;
+      }
+
+      const rustfsConn = await resolveRustfsConnection(req.user!.id, requestedConfigId, {
+        searchQuery: '',
+        targetClass: '',
+        targetCount: 1,
+        batchSize: 1,
+        maxIterations: 1,
+        resizeWidth: 640,
+        resizeHeight: 640,
+        cropMode: 'letterbox',
+        blurThreshold: 110,
+        samModel: 'auto',
+        samConfidenceThreshold: 0.8,
+        minAreaRatio: 0.08,
+        maxAreaRatio: 0.88,
+        strategyMode: 'multi_angle_industrial',
+      });
+
+      if (!rustfsConn) {
+        res.status(404).json({ error: 'No RustFS storage configuration is available.' });
+        return;
+      }
+
+      const objRes = await getRustfsObjectBytes(rustfsConn, key);
+      if (!objRes.ok) {
+        res.status(objRes.status).json({ error: objRes.error });
+        return;
+      }
+
+      res.setHeader('Content-Type', objRes.contentType);
+      res.setHeader('Cache-Control', 'private, max-age=120');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(objRes.buffer);
+    } catch (err) {
+      console.error('RustFS object proxy error:', err);
+      res.status(500).json({ error: 'Failed to load object from RustFS.' });
+    }
+  });
+
+  // ==========================================
   // 6. Vite Dev Middleware / Static Prod Serving
   // ==========================================
   if (process.env.NODE_ENV !== 'production') {
@@ -2539,12 +3374,15 @@ Only set keys inside configPatch that belong to the target nodeKind. Use "action
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Scrapedia server listening on http://0.0.0.0:${PORT}`);
+    recordServerLog('server', 'info', `Listening on http://0.0.0.0:${PORT}`);
     if (isLocalSearxngInstalled() && !(process.env.SEARXNG_URL || '').trim()) {
       void ensureLocalSearxngRunning().then((res) => {
         if (res.ok) {
           console.log(`[local-searxng] ${res.message}`);
+          recordServerLog('local-searxng', 'info', res.message);
         } else {
           console.warn(`[local-searxng] ${res.message}`);
+          recordServerLog('local-searxng', 'warn', res.message);
         }
       });
     }

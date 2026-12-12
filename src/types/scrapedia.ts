@@ -206,3 +206,177 @@ export interface AiHelpChatMessage {
   isError?: boolean;
 }
 
+export interface MonitoringServerLogEntry {
+  id: number;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  source: string;
+  message: string;
+}
+
+export interface MonitoringRunSummary {
+  id: number;
+  pipelineId: number;
+  projectName: string;
+  targetClass: string;
+  datasetVersion: string;
+  status: string;
+  searchQuery: string;
+  targetCount: number;
+  searchedCount: number;
+  downloadedCount: number;
+  preprocessedCount: number;
+  passedSamCount: number;
+  uploadedCount: number;
+  rejectedCount: number;
+  iterations: number;
+  cudaDevice: string;
+  logs: string[];
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface MonitoringOverviewResponse {
+  capturedAt: string;
+  host: {
+    hostname: string;
+    platform: string;
+    arch: string;
+    nodeVersion: string;
+    uptimeSec: number;
+    cpuCount: number;
+    cpuModel: string;
+    loadAvg1m: number;
+    loadAvg5m: number;
+    loadAvg15m: number;
+    memTotalBytes: number;
+    memFreeBytes: number;
+    memUsedBytes: number;
+    processRssBytes: number;
+    heapUsedBytes: number;
+    heapTotalBytes: number;
+    diskTotalBytes: number | null;
+    diskFreeBytes: number | null;
+  };
+  gpu: {
+    ok: boolean;
+    message: string;
+    device: string | null;
+    gpuName: string | null;
+    vramGb: number | null;
+    resolvedModel: string | null;
+    torchInstalled: boolean;
+    ultralyticsInstalled: boolean;
+    sam3PackageInstalled: boolean;
+    weightsCached: boolean;
+    hfTokenEnvConfigured: boolean;
+    geminiConfigured: boolean;
+  };
+  searxng: {
+    installed: boolean;
+    running: boolean;
+    url: string;
+    externalConfigured: boolean;
+  };
+  activeRuns: Array<{
+    runId: number;
+    detectorMode: string;
+  }>;
+  recentRuns: MonitoringRunSummary[];
+  serverLogs: MonitoringServerLogEntry[];
+}
+
+export type RustfsArtifactTypeFilter = 'all' | 'image' | 'label' | 'yaml' | 'archive' | 'other';
+export type RustfsAnalysisFilter =
+  | 'all'
+  | 'passed'
+  | 'review'
+  | 'rejected'
+  | 'high_sam'
+  | 'mid_sam'
+  | 'sharp'
+  | 'labeled'
+  | 'unlabeled';
+export type RustfsSortOption =
+  | 'newest'
+  | 'oldest'
+  | 'sam_desc'
+  | 'blur_desc'
+  | 'size_desc'
+  | 'name_asc';
+
+export interface RustfsBrowserImageItem {
+  key: string;
+  filename: string;
+  kind: 'image' | 'label' | 'yaml' | 'archive' | 'other';
+  version: string;
+  splitGroup: 'train' | 'val' | 'test' | null;
+  size: number;
+  lastModified: string | null;
+  hasLabel: boolean;
+  labelKey: string | null;
+  source: 'rustfs' | 'db_fallback';
+  datasetItem?: {
+    id: number | string;
+    pipelineId: number;
+    runId: number;
+    samScore: number;
+    blurScore: number;
+    samMaskAreaRatio: number;
+    bboxJson: [number, number, number, number];
+    labelClass: string;
+    qualityStatus: 'passed' | 'rejected' | 'review';
+    sourceDomain: string;
+    sourceUrl: string;
+    previewUrl: string;
+  } | null;
+}
+
+export interface RustfsProjectGroup {
+  projectKey: string;
+  projectName: string;
+  pipelineId: number | null;
+  targetClass: string;
+  versions: string[];
+  imageCount: number;
+  labelCount: number;
+  archiveCount: number;
+  totalBytes: number;
+  matchedCount: number;
+  hasMore: boolean;
+  nextOffset: number;
+  rustfsPrefix: string;
+  images: RustfsBrowserImageItem[];
+  archives: Array<{
+    key: string;
+    filename: string;
+    size: number;
+    lastModified: string | null;
+    kind: 'yaml' | 'archive' | 'other';
+  }>;
+}
+
+export interface RustfsBrowseResponse {
+  rustfsConnected: boolean;
+  error?: string;
+  configId: number | null;
+  configName: string | null;
+  endpoint: string | null;
+  bucket: string | null;
+  totalProjects: number;
+  totalImages: number;
+  totalLabels: number;
+  totalArchives: number;
+  totalBytes: number;
+  totalMatchedItems: number;
+  truncated: boolean;
+  availableProjects: Array<{
+    projectKey: string;
+    projectName: string;
+    imageCount: number;
+    totalObjects: number;
+  }>;
+  availableVersions: string[];
+  groups: RustfsProjectGroup[];
+}
+

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
-  Cpu,
   Database,
   FolderGit2,
   GitBranch,
@@ -12,11 +12,12 @@ import {
   X,
 } from 'lucide-react';
 import { AuthGatePage, AuthModal } from './components/AuthModal';
-import { ColabModal } from './components/ColabModal';
 import { DatasetGalleryModal } from './components/DatasetGalleryModal';
 import { FlowCanvas } from './components/FlowCanvas';
 import { ProjectsView } from './components/ProjectsView';
+import { ResourceMonitoringView } from './components/ResourceMonitoringView';
 import { RightDrawer } from './components/RightDrawer';
+import { RustfsBrowserView } from './components/RustfsBrowserView';
 import { RustfsModal } from './components/RustfsModal';
 import { TerminalConsole, TerminalPanelMode } from './components/TerminalConsole';
 import {
@@ -51,8 +52,10 @@ const INITIAL_METRICS: RunMetrics = {
 };
 
 export default function App() {
-  // Primary navigation view: Project List first, then Flow Studio
-  const [activeView, setActiveView] = useState<'projects' | 'studio'>('projects');
+  // Primary navigation view: Projects, Flow Studio, RustFS Browser, or Monitoring
+  const [activeView, setActiveView] = useState<
+    'projects' | 'studio' | 'rustfs_browser' | 'monitoring'
+  >('projects');
 
   // Active Project / Flow state
   const [nodes, setNodes] = useState<FlowNode[]>(DEFAULT_NODES);
@@ -123,7 +126,6 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [rustfsOpen, setRustfsOpen] = useState(false);
-  const [colabOpen, setColabOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -1311,10 +1313,10 @@ export default function App() {
 
               <button
                 type="button"
-                title="RustFS S3 Storage Config"
-                onClick={() => setRustfsOpen(true)}
+                title="RustFS Dataset Browser"
+                onClick={() => setActiveView('rustfs_browser')}
                 className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                  rustfsOpen
+                  activeView === 'rustfs_browser'
                     ? 'bg-[#2B2D31] text-white'
                     : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
                 }`}
@@ -1324,15 +1326,15 @@ export default function App() {
 
               <button
                 type="button"
-                title="Google Colab CUDA Runner"
-                onClick={() => setColabOpen(true)}
+                title="Resource Monitoring & Logging"
+                onClick={() => setActiveView('monitoring')}
                 className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                  colabOpen
+                  activeView === 'monitoring'
                     ? 'bg-[#2B2D31] text-white'
                     : 'text-[#8E9299] hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
-                <Cpu className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                <Activity className="w-[18px] h-[18px]" strokeWidth={1.8} />
               </button>
             </div>
           </div>
@@ -1364,7 +1366,7 @@ export default function App() {
           </div>
         </nav>
 
-        {/* Main Workspace: Project List OR Flow Studio */}
+        {/* Main Workspace: Project List, RustFS Browser, Resource Monitoring, OR Flow Studio */}
         {activeView === 'projects' ? (
           <ProjectsView
             projects={savedPipelines}
@@ -1377,6 +1379,26 @@ export default function App() {
             onCreateProject={handleCreateProject}
             onDeleteProject={handleDeleteProject}
             onCreateProjectVersion={handleSwitchOrCreateVersion}
+          />
+        ) : activeView === 'rustfs_browser' ? (
+          <RustfsBrowserView
+            authToken={authToken}
+            rustfsConfigs={rustfsConfigs}
+            activeRustfsId={activeRustfsId}
+            onSelectRustfsConfig={(id) => setActiveRustfsId(id)}
+            onOpenRustfsConfig={() => setRustfsOpen(true)}
+            onOpenProjectStudio={(id) => {
+              const proj = savedPipelines.find((p) => p.id === id);
+              if (proj) openProjectInStudio(proj);
+            }}
+          />
+        ) : activeView === 'monitoring' ? (
+          <ResourceMonitoringView
+            authToken={authToken}
+            onOpenProjectById={(id) => {
+              const proj = savedPipelines.find((p) => p.id === id);
+              if (proj) openProjectInStudio(proj);
+            }}
           />
         ) : (
           <>
@@ -1570,7 +1592,6 @@ export default function App() {
               activeRustfsId={activeRustfs?.id ?? null}
               rustfsConnectionStatus={rustfsConnectionStatus}
               onOpenRustfsModal={() => setRustfsOpen(true)}
-              onOpenColabModal={() => setColabOpen(true)}
             />
           </>
         )}
@@ -1638,12 +1659,6 @@ export default function App() {
           setRustfsOpen(false);
           setAuthModalOpen(true);
         }}
-      />
-
-      <ColabModal
-        open={colabOpen}
-        onClose={() => setColabOpen(false)}
-        exportParams={derivedParams}
       />
 
       {guideOpen && (

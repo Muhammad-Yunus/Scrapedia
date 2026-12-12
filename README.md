@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <img src="public/assets/aistudio/Screenshot_2026-12-12_163455_7b77cb32.png" alt="Scrapedia Visual Flow Studio & SAM 3.1 Inspector" width="100%" />
+  <img src="docs/scrapedia-flow-studio.png" alt="Scrapedia Visual Flow Studio & SAM 3.1 Inspector" width="100%" />
 </p>
 
 </div>
@@ -34,22 +34,22 @@
 ### Dataset Projects & Versioning
 Organize isolated dataset projects with a **4-Step Project Wizard**, opt-in/opt-out feature toggles, version branching (`v1`, `v2`, ...), structured RustFS prefixes, and quick-start templates.
 
-![Scrapedia Dataset Projects](public/assets/aistudio/Screenshot_2026-12-12_163242_8a1d02f2.png)
+![Scrapedia Dataset Projects](docs/scrapedia-projects.png)
 
 ### Project Dataset Gallery & Bounding Box Curation
 Inspect **Approved**, **Review**, and **Rejected** dataset items with SAM 3.1 confidence scores, Laplacian sharpness metrics, interactive bounding-box overlays, and bulk curation controls.
 
-![Scrapedia Project Dataset Gallery](public/assets/aistudio/Screenshot_2026-12-12_163505_92cae3bd.png)
+![Scrapedia Project Dataset Gallery](docs/scrapedia-gallery.png)
 
 ### RustFS Dataset Browser (Lazy-Loaded Cross-Project Explorer)
 Browse collected images, YOLO `.txt` labels, `data.yaml`, and archives grouped by project directly from RustFS S3 with lazy-loaded batches (**Load More**), multi-faceted filtering (version, type, split, analysis result), bounding-box overlays, and **Download Dataset (.zip)**.
 
-![Scrapedia RustFS Dataset Browser](public/assets/aistudio/Screenshot_2026-12-12_163528_80983806.png)
+![Scrapedia RustFS Dataset Browser](docs/scrapedia-rustfs-browser.png)
 
 ### Resource Monitoring & Live Logs
 Monitor real-time host CPU, RAM, disk footprint, GPU/SAM & Local SearXNG health, pipeline run history, and searchable live server event logs.
 
-![Scrapedia Resource Monitoring & Logs](public/assets/aistudio/Screenshot_2026-12-12_163550_eab65b0e.png)
+![Scrapedia Resource Monitoring & Logs](docs/scrapedia-monitoring.png)
 
 ---
 
@@ -90,8 +90,12 @@ Scrapedia supports **13 modular node types** that can be enabled via the 4-Step 
 
 ```text
 scrapedia/
-├── public/
-│   └── assets/aistudio/                 # Application screenshots used in README
+├── docs/                                # Application screenshots used in README
+│   ├── scrapedia-flow-studio.png
+│   ├── scrapedia-projects.png
+│   ├── scrapedia-gallery.png
+│   ├── scrapedia-rustfs-browser.png
+│   └── scrapedia-monitoring.png
 ├── python/
 │   └── sam_worker.py                    # Direct stdio CUDA / MPS worker (mandatory SAM 3.1 + HF_TOKEN check)
 ├── src/
